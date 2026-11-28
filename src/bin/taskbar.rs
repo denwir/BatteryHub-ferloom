@@ -5743,6 +5743,8 @@ impl App {
             if !gone.is_empty() {
                 dbg_log(&format!("forgot devices not seen for 7 days: {gone:?}"));
                 for k in &gone {
+                    self.known_saved.remove(k);
+                    self.seen_saved.remove(k);
                     self.history.remove(k);
                     self.low_battery.forget(k);
                     self.vibrations.forget(k);

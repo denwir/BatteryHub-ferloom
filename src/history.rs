@@ -87,7 +87,15 @@ impl History {
             return true;
         };
         let seen = s.pending.map(|p| p.t).unwrap_or(last.t);
-        if now < seen || now - seen > gap {
+        if now < seen {
+            // The clock moved back. Replace the overlapping tail with a new stretch.
+            s.pending = None;
+            s.pts.truncate(s.pts.partition_point(|p| p.t < now));
+            s.pts.push(Point { flags: flags | START, ..obs });
+            self.dirty = true;
+            return true;
+        }
+        if now - seen > gap {
             // Not read for a while: the stretch ended at the last reading, a new one starts.
             if let Some(p) = s.pending.take() {
                 s.pts.push(p);
@@ -420,6 +428,21 @@ mod tests {
         assert_eq!(h.points("m").len(), 4);
         assert!(h.points("m")[0].starts());
         assert!(h.points("m")[3].charging());
+    }
+
+    #[test]
+    fn clock_rollback_replaces_overlapping_readings() {
+        let mut h = History::default();
+        assert!(h.record("m", 900, 90, false, false, GAP));
+        assert!(h.record("m", 1000, 80, false, false, GAP));
+        assert!(!h.record("m", 1010, 80, false, false, GAP));
+        assert!(h.record("m", 990, 70, false, false, GAP));
+        h.flush();
+
+        let previous = Point { t: 900, level: 90, flags: START };
+        let current = Point { t: 990, level: 70, flags: START };
+        assert_eq!(segments(h.points("m"), 0, 990), vec![vec![previous], vec![current]]);
+        assert_eq!(History::decode(&h.encode()).points("m"), &[previous, current]);
     }
 
     #[test]

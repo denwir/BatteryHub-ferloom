@@ -35,10 +35,11 @@ unsafe fn silent_com(name_part: &str) -> bool {
             let Ok(coll) = en.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
                 return false;
             };
-            let Ok(n) = coll.GetCount() else { continue };
+            let Ok(n) = coll.GetCount() else { return false };
             for i in 0..n {
-                let Ok(dev) = coll.Item(i) else { continue };
-                if !is_endpoint(&dev, name_part) {
+                let Ok(dev) = coll.Item(i) else { return false };
+                let Some(matches) = is_endpoint(&dev, name_part) else { return false };
+                if !matches {
                     continue;
                 }
                 found = true;
@@ -62,34 +63,46 @@ unsafe fn silent_com(name_part: &str) -> bool {
 /// localized around the device part, so only a fragment of the hardware name is matched.
 static MATCH: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 
-unsafe fn is_endpoint(dev: &windows::Win32::Media::Audio::IMMDevice, name_part: &str) -> bool {
+unsafe fn is_endpoint(dev: &windows::Win32::Media::Audio::IMMDevice, name_part: &str) -> Option<bool> {
     unsafe {
-        let Ok(pw) = dev.GetId() else { return false };
-        let id = pw.to_string().unwrap_or_default();
+        let pw = dev.GetId().ok()?;
+        let id = (!pw.0.is_null()).then(|| pw.to_string().ok()).flatten();
         windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
-        let map = MATCH.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = format!("{name_part}|{id}");
-        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(known) = map.get(&key) {
-            return *known;
-        }
-        let is = friendly_name(dev).to_lowercase().contains(&name_part.to_lowercase());
-        map.insert(key, is);
-        is
+        let id = id.filter(|id| !id.is_empty())?;
+        let cache = MATCH.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        match_endpoint(&mut cache, &id, name_part, || friendly_name(dev))
     }
 }
 
-unsafe fn friendly_name(dev: &windows::Win32::Media::Audio::IMMDevice) -> String {
+fn match_endpoint(
+    cache: &mut HashMap<String, bool>,
+    id: &str,
+    name_part: &str,
+    read_name: impl FnOnce() -> Option<String>,
+) -> Option<bool> {
+    let key = format!("{name_part}|{id}");
+    if let Some(&known) = cache.get(&key) {
+        return Some(known);
+    }
+    let name = read_name().filter(|name| !name.trim().is_empty())?;
+    let matches = name.to_lowercase().contains(&name_part.to_lowercase());
+    cache.insert(key, matches);
+    Some(matches)
+}
+
+unsafe fn friendly_name(dev: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
     use windows::Win32::System::Com::STGM_READ;
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Variant::VT_LPWSTR;
     unsafe {
-        let Ok(store) = dev.OpenPropertyStore(STGM_READ) else { return String::new() };
-        let Ok(mut pv) = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) else { return String::new() };
+        let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+        let mut pv = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok()?;
         let name = if pv.Anonymous.Anonymous.vt == VT_LPWSTR {
-            windows::core::PCWSTR::from_raw(pv.Anonymous.Anonymous.Anonymous.pwszVal.0).to_string().unwrap_or_default()
+            let pw = pv.Anonymous.Anonymous.Anonymous.pwszVal;
+            (!pw.0.is_null()).then(|| windows::core::PCWSTR::from_raw(pw.0).to_string().ok()).flatten()
         } else {
-            String::new()
+            None
         };
         let _ = PropVariantClear(&mut pv);
         name
@@ -99,3 +112,19 @@ unsafe fn friendly_name(dev: &windows::Win32::Media::Audio::IMMDevice) -> String
 /// PKEY_Device_FriendlyName (a45c254e-df1c-4efd-8020-67d146a850e0, pid 14).
 const PKEY_DEVICE_FRIENDLY_NAME: windows::Win32::Foundation::PROPERTYKEY =
     windows::Win32::Foundation::PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_name_is_retried_after_property_read_failure() {
+        let mut cache = HashMap::new();
+        assert_eq!(match_endpoint(&mut cache, "headset", "g435", || None), None);
+        assert_eq!(match_endpoint(&mut cache, "headset", "g435", || Some(" ".into())), None);
+        assert_eq!(match_endpoint(&mut cache, "headset", "g435", || Some("Logitech G435".into())), Some(true));
+        assert_eq!(match_endpoint(&mut cache, "headset", "g435", || panic!("name should be cached")), Some(true));
+        assert_eq!(match_endpoint(&mut cache, "speakers", "g435", || Some("USB Speakers".into())), Some(false));
+        assert_eq!(match_endpoint(&mut cache, "speakers", "g435", || panic!("name should be cached")), Some(false));
+    }
+}

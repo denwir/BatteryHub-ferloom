@@ -495,14 +495,20 @@ const DEVICE_SUBKEYS: &[&str] = &[
     "Separated",
 ];
 
+fn delete_device_values(settings_key: &str, device_keys: &[impl AsRef<str>]) {
+    for name in DEVICE_SUBKEYS.iter().chain(["Seen", "Known"].iter()) {
+        if let Some(k) = inst::open(HKCU, &sub(settings_key, name), true) {
+            for key in device_keys {
+                k.delete_value(key.as_ref());
+            }
+        }
+    }
+}
+
 /// Deletes every setting BatteryHub keeps for one device (name, order, warning levels, colours,
 /// hover, when it was last seen and what it was): "Delete device" in the dashboard.
 pub fn forget_device(settings_key: &str, device_key: &str) {
-    for name in DEVICE_SUBKEYS.iter().chain(["Seen", "Known"].iter()) {
-        if let Some(k) = inst::open(HKCU, &sub(settings_key, name), true) {
-            k.delete_value(device_key);
-        }
-    }
+    delete_device_values(settings_key, &[device_key]);
     // Connections joined into it have no device to be read as any more.
     for (member, target) in merged_targets(settings_key) {
         if target == device_key {
@@ -691,7 +697,8 @@ fn expired(seen: &HashMap<String, u64>, merged: &HashMap<String, String>, now: u
 pub fn forget_unseen(settings_key: &str, now: u64) -> Vec<String> {
     let seen = seen_times(settings_key);
     let mut known: HashSet<String> = HashSet::new();
-    for name in DEVICE_SUBKEYS {
+    // Earlier versions could leave Known behind after deleting the last-seen date.
+    for name in DEVICE_SUBKEYS.iter().copied().chain(["Known"]) {
         if let Some(k) = inst::open(HKCU, &sub(settings_key, name), false) {
             // The system sensors keep their place: they are never dated, so never forgotten.
             known.extend(k.values().into_iter().map(|v| v.0).filter(|k| !k.starts_with(crate::sysmon::SYS_PREFIX)));
@@ -708,13 +715,7 @@ pub fn forget_unseen(settings_key: &str, now: u64) -> Vec<String> {
     if gone.is_empty() {
         return gone;
     }
-    for name in DEVICE_SUBKEYS.iter().chain(std::iter::once(&"Seen")) {
-        if let Some(k) = inst::open(HKCU, &sub(settings_key, name), true) {
-            for key in &gone {
-                k.delete_value(key);
-            }
-        }
-    }
+    delete_device_values(settings_key, &gone);
     gone
 }
 
@@ -1274,6 +1275,29 @@ mod tests {
         forget_device(sk, "x");
         assert_eq!(battery_alerts(sk, "x"), Default::default());
         assert!(inst::delete_tree(HKCU, sk));
+    }
+
+    #[test]
+    fn expired_devices_are_removed_from_known_and_seen() {
+        let sk = format!(r"Software\BatteryHub-Test-Forget-{}", std::process::id());
+        let now = FORGET_SECS + 2;
+        assert!(set_known(&sk, "old", "Old mouse"));
+        assert!(set_known(&sk, "recent", "Recent mouse"));
+        assert!(set_known(&sk, "undated", "Undated mouse"));
+        assert!(mark_seen(&sk, &["old".into()], 1));
+        assert!(mark_seen(&sk, &["recent".into()], now));
+
+        let gone = forget_unseen(&sk, now);
+        assert_eq!(seen_times(&sk).get("undated"), Some(&now));
+        assert!(mark_seen(&sk, &["recent".into()], now + 1));
+        let gone_later = forget_unseen(&sk, now + FORGET_SECS + 1);
+        let remaining_known = known(&sk);
+        let remaining_seen = seen_times(&sk);
+        assert!(inst::delete_tree(HKCU, &sk));
+        assert_eq!(gone, vec!["old".to_string()]);
+        assert_eq!(gone_later, vec!["undated".to_string()]);
+        assert_eq!(remaining_known, vec![("recent".into(), "Recent mouse".into())]);
+        assert_eq!(remaining_seen, HashMap::from([("recent".into(), now + 1)]));
     }
 
     #[test]
