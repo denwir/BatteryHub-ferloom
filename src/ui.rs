@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Gdi::{
     HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::device::DeviceStatus;
@@ -246,30 +246,14 @@ pub fn set_tooltip_theme(tip: HWND, dark: bool) {
 
 // ---- background polling ------------------------------------------------------------------------
 
-/// Runs `poll_devices(rescan)` on a worker thread and posts the result to `hwnd` as `msg`
-/// (LPARAM = Box<Vec<DeviceStatus>> raw pointer; the receiver must take it back with `take_result`).
+/// Runs a device poll on a worker thread and posts a result ticket.
 pub fn poll_async(hwnd: HWND, msg: u32, rescan: bool) {
-    run_async(hwnd, msg, move || crate::device::poll_devices(rescan));
+    crate::window_results::spawn(hwnd, msg, move || crate::device::poll_devices(rescan));
 }
 
-/// Runs `read` on a worker thread and posts its result to `hwnd` as `msg` (see `take_result`).
+/// Runs a custom battery read on a worker thread and posts a result ticket.
 pub fn run_async(hwnd: HWND, msg: u32, read: impl FnOnce() -> Vec<DeviceStatus> + Send + 'static) {
-    let h = hwnd.0 as usize;
-    std::thread::spawn(move || {
-        let devices = read();
-        let ptr = Box::into_raw(Box::new(devices));
-        unsafe {
-            if PostMessageW(Some(HWND(h as *mut c_void)), msg, WPARAM(0), LPARAM(ptr as isize)).is_err() {
-                drop(Box::from_raw(ptr));
-            }
-        }
-    });
-}
-
-/// # Safety
-/// `lparam` must come from a message posted by `poll_async`.
-pub unsafe fn take_result(lparam: LPARAM) -> Vec<DeviceStatus> {
-    unsafe { *Box::from_raw(lparam.0 as *mut Vec<DeviceStatus>) }
+    crate::window_results::spawn(hwnd, msg, read);
 }
 
 // ---- autostart ---------------------------------------------------------------------------------
@@ -532,6 +516,7 @@ impl Drop for MenuIcons {
 
 /// What an owner-drawn menu item shows.
 struct MenuItemData {
+    menu: usize,
     text: String,
     glyph: Option<char>,
     popup: bool,
@@ -540,6 +525,8 @@ struct MenuItemData {
 
 /// Colours, sizes and fonts of the open menu (one menu is open at a time).
 struct MenuStyle {
+    owner: HWND,
+    items: std::collections::BTreeMap<usize, MenuItemData>,
     s: f32,
     font: HFONT,
     icons: HFONT,
@@ -553,6 +540,7 @@ struct MenuStyle {
 
 thread_local! {
     static MENU_STYLE: std::cell::RefCell<Option<MenuStyle>> = const { std::cell::RefCell::new(None) };
+    static NEXT_MENU_ITEM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A popup menu (and its submenus) drawn like Windows 11's own context menus: taller rows,
@@ -562,9 +550,6 @@ thread_local! {
 pub struct ModernMenu {
     /// Rounds the corners of the menu windows (#32768) while this menu is open.
     hook: Option<windows::Win32::UI::WindowsAndMessaging::HHOOK>,
-    /// Boxed: the menu items point at them, so they must not move when the list grows.
-    #[allow(clippy::vec_box)]
-    items: Vec<Box<MenuItemData>>,
     brush: windows::Win32::Graphics::Gdi::HBRUSH,
 }
 
@@ -585,6 +570,8 @@ impl ModernMenu {
             (rgb(249, 249, 249), rgb(234, 234, 234), rgb(26, 26, 26), rgb(160, 160, 160), rgb(226, 226, 226))
         };
         let style = MenuStyle {
+            owner,
+            items: std::collections::BTreeMap::new(),
             s,
             font: text_font,
             icons: font(px(14.0), 400, icon_font_face()),
@@ -614,12 +601,11 @@ impl ModernMenu {
             )
             .ok()
         };
-        let mut me = ModernMenu { hook, items: Vec::new(), brush };
-        me.convert(menu, icons);
-        me
+        Self::convert(menu, icons);
+        ModernMenu { hook, brush }
     }
 
-    fn convert(&mut self, menu: windows::Win32::UI::WindowsAndMessaging::HMENU, icons: &MenuIcons) {
+    fn convert(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, icons: &MenuIcons) {
         use windows::Win32::UI::WindowsAndMessaging::*;
         let n = unsafe { GetMenuItemCount(Some(menu)) };
         for pos in 0..n.max(0) as u32 {
@@ -638,21 +624,30 @@ impl ModernMenu {
             let popup = !mii.hSubMenu.0.is_null();
             let text = util::from_wide(&buf[..(mii.cch as usize).min(buf.len())]);
             let glyph = icons.glyph_of(menu, pos, mii.wID);
-            let data = Box::new(MenuItemData { text, glyph, popup, separator });
+            let id = NEXT_MENU_ITEM.with(|next| {
+                let id = next.get().checked_add(1).expect("menu item IDs exhausted");
+                next.set(id);
+                id
+            });
+            let data = MenuItemData { menu: menu.0 as usize, text, glyph, popup, separator };
+            MENU_STYLE.with(|m| {
+                if let Some(style) = m.borrow_mut().as_mut() {
+                    style.items.insert(id, data);
+                }
+            });
             let set = MENUITEMINFOW {
                 cbSize: size_of::<MENUITEMINFOW>() as u32,
                 fMask: MIIM_FTYPE | MIIM_DATA | MIIM_BITMAP,
                 fType: MENU_ITEM_TYPE(mii.fType.0 | MFT_OWNERDRAW.0),
-                dwItemData: &*data as *const MenuItemData as usize,
+                dwItemData: id,
                 hbmpItem: windows::Win32::Graphics::Gdi::HBITMAP::default(),
                 ..Default::default()
             };
             unsafe {
                 let _ = SetMenuItemInfoW(menu, pos, true, &set);
             }
-            self.items.push(data);
             if popup {
-                self.convert(mii.hSubMenu, icons);
+                Self::convert(mii.hSubMenu, icons);
             }
         }
     }
@@ -705,87 +700,94 @@ impl Drop for ModernMenu {
         unsafe {
             let _ = DeleteObject(HGDIOBJ(self.brush.0));
         }
-        self.items.clear();
     }
 }
 
-/// WM_MEASUREITEM for a menu: true when it was one of ours.
-pub fn measure_menu_item(lp: LPARAM) -> bool {
-    use windows::Win32::UI::Controls::{MEASUREITEMSTRUCT, ODT_MENU};
-    let mis = unsafe { &mut *(lp.0 as *mut MEASUREITEMSTRUCT) };
-    if mis.CtlType != ODT_MENU || mis.itemData == 0 {
-        return false;
+/// Whether this is the owner of the active owner-drawn menu.
+pub fn owns_modern_menu(owner: HWND) -> bool {
+    MENU_STYLE.with(|m| m.borrow().as_ref().is_some_and(|style| style.owner == owner))
+}
+
+fn menu_item_size(
+    items: &std::collections::BTreeMap<usize, MenuItemData>,
+    id: usize,
+    scale: f32,
+    text_width: impl FnOnce(&str) -> (i32, i32),
+) -> Option<(u32, u32)> {
+    let item = items.get(&id)?;
+    let px = |v: f32| (v * scale).round() as i32;
+    if item.separator {
+        return Some((px(16.0) as u32, px(7.0) as u32));
     }
+    let (width, check) = text_width(&item.text);
+    // Windows adds the check-mark column itself.
+    Some(((px(34.0) + width + px(30.0) - check).max(px(120.0)) as u32, px(24.0) as u32))
+}
+
+#[cfg(test)]
+#[test]
+fn menu_measurement_requires_a_registered_item() {
+    let item = MenuItemData { menu: 1, text: "Settings".into(), glyph: None, popup: false, separator: false };
+    let separator = MenuItemData { menu: 1, text: String::new(), glyph: None, popup: false, separator: true };
+    let items = std::collections::BTreeMap::from([(10, item), (20, separator)]);
+    assert_eq!(menu_item_size(&items, 30, 1.0, |_| panic!("unknown item")), None);
+    assert_eq!(menu_item_size(&items, 20, 1.5, |_| panic!("separator has no text")), Some((24, 11)));
+    assert_eq!(
+        menu_item_size(&items, 10, 1.0, |text| {
+            assert_eq!(text, "Settings");
+            (80, 16)
+        }),
+        Some((128, 24)),
+    );
+}
+
+/// Measures an item registered on the active owner-drawn menu.
+///
+/// ```compile_fail,E0308
+/// use batteryhub::ui::measure_menu_item;
+/// use windows::Win32::Foundation::{HWND, LPARAM};
+/// measure_menu_item(HWND::default(), LPARAM(0));
+/// ```
+pub fn measure_menu_item(owner: HWND, id: usize) -> Option<(u32, u32)> {
     MENU_STYLE.with(|m| {
         let m = m.borrow();
-        let Some(st) = m.as_ref() else { return false };
-        let item = unsafe { &*(mis.itemData as *const MenuItemData) };
-        let px = |v: f32| (v * st.s).round() as i32;
-        if item.separator {
-            mis.itemWidth = px(16.0) as u32;
-            mis.itemHeight = px(7.0) as u32;
-            return true;
-        }
-        let w = unsafe {
+        let style = m.as_ref().filter(|style| style.owner == owner)?;
+        menu_item_size(&style.items, id, style.s, |text| unsafe {
             let dc = CreateCompatibleDC(None);
-            let old = SelectObject(dc, HGDIOBJ(st.font.0));
-            let w = text_width(dc, &item.text);
+            let old = SelectObject(dc, HGDIOBJ(style.font.0));
+            let width = text_width(dc, text);
             SelectObject(dc, old);
             let _ = DeleteDC(dc);
-            w
-        };
-        // Icon column, text, then room for the chevron. Windows adds the check-mark width
-        // itself; it is taken back here.
-        let check = unsafe { windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXMENUCHECK) };
-        mis.itemWidth = (px(34.0) + w + px(30.0) - check).max(px(120.0)) as u32;
-        mis.itemHeight = px(24.0) as u32;
-        true
+            let check = windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_CXMENUCHECK);
+            (width, check)
+        })
     })
 }
 
-/// WM_DRAWITEM for a menu: true when it was one of ours.
-pub fn draw_menu_item(lp: LPARAM) -> bool {
+/// Draws an item registered on the active owner-drawn menu.
+pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMSTRUCT) -> bool {
     use windows::Win32::Graphics::Gdi::{BitBlt, ExcludeClipRect, SRCCOPY};
-    use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_CHECKED, ODS_DISABLED, ODS_GRAYED, ODS_SELECTED, ODT_MENU};
-    let dis = unsafe { &*(lp.0 as *const DRAWITEMSTRUCT) };
-    if dis.CtlType != ODT_MENU || dis.itemData == 0 {
+    use windows::Win32::UI::Controls::{ODS_CHECKED, ODS_DISABLED, ODS_GRAYED, ODS_SELECTED, ODT_MENU};
+    if dis.CtlType != ODT_MENU || dis.hDC.is_invalid() {
         return false;
     }
     MENU_STYLE.with(|m| {
         let m = m.borrow();
-        let Some(st) = m.as_ref() else { return false };
-        let item = unsafe { &*(dis.itemData as *const MenuItemData) };
+        let Some(st) = m.as_ref().filter(|style| style.owner == owner) else { return false };
+        let Some(item) = st.items.get(&dis.itemData).filter(|item| item.menu == dis.hwndItem.0 as usize) else { return false };
         let px = |v: f32| (v * st.s).round() as i32;
         let rc = dis.rcItem;
-        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        let (Some(w), Some(h)) = (rc.right.checked_sub(rc.left), rc.bottom.checked_sub(rc.top)) else { return false };
         if w <= 0 || h <= 0 {
             return true;
         }
         let disabled = dis.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
         let selected = dis.itemState.0 & ODS_SELECTED.0 != 0 && !disabled && !item.separator;
         let checked = dis.itemState.0 & ODS_CHECKED.0 != 0;
+        let Some(mut buffer) = crate::gui::Buffer::new(w, h) else { return false };
+        let dc = buffer.dc;
+        let pix = buffer.px();
         unsafe {
-            // Drawn into a bitmap first: the rounded highlight is antialiased there.
-            let dc = CreateCompatibleDC(Some(dis.hDC));
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-                let _ = DeleteDC(dc);
-                return true;
-            };
-            let old_b = SelectObject(dc, HGDIOBJ(bmp.0));
-            let pix = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
             let bgr = |c: COLORREF| {
                 let (r, g, b) = split(c);
                 (r as u32) << 16 | (g as u32) << 8 | b as u32
@@ -832,7 +834,7 @@ pub fn draw_menu_item(lp: LPARAM) -> bool {
                     let (fr, fg_, fb) = split(fg);
                     for (i, a) in crate::gui::earbuds_icon(n, true, true).into_iter().enumerate() {
                         let (x, y) = (x0 + i as i32 % n, y0 + i as i32 / n);
-                        if a == 0 || y < 0 || y >= h {
+                        if a == 0 || x < 0 || x >= w || y < 0 || y >= h {
                             continue;
                         }
                         let d = &mut pix[(y * w + x) as usize];
@@ -862,9 +864,6 @@ pub fn draw_menu_item(lp: LPARAM) -> bool {
             }
             let _ = windows::Win32::Graphics::Gdi::GdiFlush();
             let _ = BitBlt(dis.hDC, rc.left, rc.top, w, h, Some(dc), 0, 0, SRCCOPY);
-            SelectObject(dc, old_b);
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
-            let _ = DeleteDC(dc);
             // Keeps Windows from drawing its own submenu arrow over ours.
             ExcludeClipRect(dis.hDC, rc.left, rc.top, rc.right, rc.bottom);
         }

@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = Achtergrond achter t
 Icons above percentages (narrower) = Pictogrammen boven percentages (smallere weergave)
 Battery history = Batterijgeschiedenis
 Battery level, last {range} = Batterijniveau, laatste {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = BatteryHub {new} is beschikbaar. GitHub openen om het installatieprogramma handmatig te downloaden?
 Battery life = Batterijduur
 Battery voltage = Batterijspanning
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = BatteryHub toont nu één pictogram per apparaat in het systeemvak, met het niveau in het pictogram.\n\nWindows plaatst deze pictogrammen zoals alle andere: sleep ze om de volgorde te wijzigen, of verplaats ze naar of uit het gebied met verborgen pictogrammen. Zie je ze niet, open dan Instellingen > Persoonlijke instellingen > Taakbalk > Andere systeemvakpictogrammen en zet BatteryHub aan.

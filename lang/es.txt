@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = Fondo detrás del te
 Icons above percentages (narrower) = Iconos encima de los porcentajes (más estrecho)
 Battery history = Historial de batería
 Battery level, last {range} = Nivel de batería, últimos {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = BatteryHub {new} está disponible. ¿Abrir GitHub para descargar el instalador manualmente?
 Battery life = Duración de la batería
 Battery voltage = Voltaje de la batería
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = BatteryHub muestra ahora un icono por dispositivo en el área de notificación, con su nivel dibujado en el icono.\n\nWindows coloca estos iconos como cualquier otro: arrástralos para reordenarlos o muévelos dentro o fuera del área de iconos ocultos. Si no los ves, abre Configuración > Personalización > Barra de tareas > Otros iconos de la bandeja del sistema y activa BatteryHub.

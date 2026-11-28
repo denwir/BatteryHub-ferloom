@@ -417,6 +417,7 @@ extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_CREATE => {
+                crate::window_results::open(h);
                 let dpi = GetDpiForWindow(h);
                 STATE.with(|s| {
                     let mut s = s.borrow_mut();
@@ -426,18 +427,13 @@ extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 });
                 create_controls();
                 apply_theme(h);
-                let hv = h.0 as usize;
-                std::thread::spawn(move || {
-                    let ptr = Box::into_raw(Box::new(report::scan()));
-                    if PostMessageW(Some(HWND(hv as *mut c_void)), WM_CANDIDATES, WPARAM(0), LPARAM(ptr as isize)).is_err() {
-                        drop(Box::from_raw(ptr));
-                    }
-                });
+                crate::window_results::spawn(h, WM_CANDIDATES, report::scan);
                 LRESULT(0)
             }
             WM_CANDIDATES => {
-                let list = Box::from_raw(lp.0 as *mut Vec<Candidate>);
-                fill_devices(*list);
+                if let Some(list) = crate::window_results::take(h, msg, wp) {
+                    fill_devices(list);
+                }
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
@@ -508,6 +504,7 @@ extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 LRESULT(1)
             }
             WM_DESTROY => {
+                crate::window_results::close(h);
                 let old = STATE.with(|s| std::mem::take(&mut *s.borrow_mut()));
                 for o in [HGDIOBJ(old.font.0), HGDIOBJ(old.bg.0), HGDIOBJ(old.ctl.0)] {
                     if !o.is_invalid() {

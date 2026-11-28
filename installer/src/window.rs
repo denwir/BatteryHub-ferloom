@@ -10,6 +10,7 @@ use batteryhub::gui::{self, Buffer, Face, Fonts, Hits, Theme, Tween, rect};
 use batteryhub::install::{self as inst, Edition, Level, Log};
 use batteryhub::ui::rgb;
 use batteryhub::update::Release;
+use batteryhub::window_results::{self, WindowTarget};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -105,15 +106,6 @@ fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     UI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.as_mut().map(f)))
 }
 
-fn post(hwnd: usize, w: Work) {
-    let p = Box::into_raw(Box::new(w));
-    unsafe {
-        if PostMessageW(Some(HWND(hwnd as *mut _)), WM_WORK, WPARAM(0), LPARAM(p as isize)).is_err() {
-            drop(Box::from_raw(p));
-        }
-    }
-}
-
 impl Ui {
     fn px(&self, v: f32) -> i32 {
         (v * self.s).round() as i32
@@ -155,13 +147,13 @@ impl Ui {
 
     // ---- actions -------------------------------------------------------------------------------
 
-    fn log_sink(&self) -> inst::LogSink {
-        let h = self.hwnd.0 as usize;
-        Box::new(move |level, msg| post(h, Work::Log(level, msg.to_string())))
+    fn log_sink(target: WindowTarget) -> inst::LogSink {
+        Box::new(move |level, msg| target.post(WM_WORK, Work::Log(level, msg.to_string())))
     }
 
     fn start_install(&mut self, release: Option<Release>) {
-        let (ed, payload, st, c, h) = (self.ed, self.payload, self.st.clone(), self.choices, self.hwnd.0 as usize);
+        let Some(target) = window_results::target(self.hwnd) else { return };
+        let (ed, payload, st, c) = (self.ed, self.payload, self.st.clone(), self.choices);
         self.title = match (&release, setup::plan(&st)) {
             (Some(r), _) => format!("Installing BatteryHub v{}", inst::label_of(&r.version).trim_start_matches('v')),
             (None, Plan::Install) => format!("Installing BatteryHub {}", self.version_label()),
@@ -170,27 +162,28 @@ impl Ui {
             (None, Plan::Downgrade(_)) => format!("Going back to {}", self.version_label()),
         };
         self.begin_work();
-        let sink = self.log_sink();
+        let sink = Self::log_sink(target);
         std::thread::spawn(move || {
             let log = Log::new(&format!("{} {} - Setup", ed.name, inst::version_label()), Some(sink));
-            let progress = |f: f32, t: &str| post(h, Work::Progress(f, t.to_string()));
+            let progress = |f: f32, t: &str| target.post(WM_WORK, Work::Progress(f, t.to_string()));
             let r = match &release {
                 Some(r) => setup::install_release(&log, r, &c, &progress).map(|_| format!("BatteryHub v{} is installed.", r.version)),
                 None => setup::install(&ed, payload, &log, &st, &c, &progress).map(|_| format!("BatteryHub {} is installed.", inst::version_label())),
             };
-            post(h, Work::Finished(r));
+            target.post(WM_WORK, Work::Finished(r));
         });
     }
 
     fn start_uninstall(&mut self) {
-        let (ed, st, purge, h) = (self.ed, self.st.clone(), self.purge, self.hwnd.0 as usize);
+        let Some(target) = window_results::target(self.hwnd) else { return };
+        let (ed, st, purge) = (self.ed, self.st.clone(), self.purge);
         self.title = "Uninstalling BatteryHub".into();
         self.uninstalled = true;
         self.begin_work();
-        let sink = self.log_sink();
+        let sink = Self::log_sink(target);
         std::thread::spawn(move || {
             let log = Log::new(&format!("{} {} - Uninstall", ed.name, inst::version_label()), Some(sink));
-            let progress = |f: f32, t: &str| post(h, Work::Progress(f, t.to_string()));
+            let progress = |f: f32, t: &str| target.post(WM_WORK, Work::Progress(f, t.to_string()));
             let r = setup::uninstall(&ed, &log, &st, purge, &progress).map(|_| {
                 if purge {
                     "BatteryHub was removed, with its settings and battery history.".to_string()
@@ -198,7 +191,7 @@ impl Ui {
                     "BatteryHub was removed. Your settings and battery history were kept for a later install.".to_string()
                 }
             });
-            post(h, Work::Finished(r));
+            target.post(WM_WORK, Work::Finished(r));
         });
     }
 
@@ -213,8 +206,7 @@ impl Ui {
 
     fn load_releases(&mut self) {
         self.releases = None;
-        let h = self.hwnd.0 as usize;
-        std::thread::spawn(move || post(h, Work::Releases(batteryhub::update::list_releases())));
+        window_results::spawn(self.hwnd, WM_WORK, || Work::Releases(batteryhub::update::list_releases()));
         self.go(Page::Versions);
     }
 
@@ -274,7 +266,13 @@ impl Ui {
                 if let Some(Ok(list)) = &self.releases
                     && let Some(r) = list.get((id - ID_RELEASE) as usize).cloned()
                 {
-                    self.start_install(Some(r));
+                    if r.can_install() {
+                        self.start_install(Some(r));
+                    } else {
+                        unsafe {
+                            let _ = ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(&r.page_url), None, None, SW_SHOWNORMAL);
+                        }
+                    }
                 }
             }
             (Page::Uninstall, ID_PURGE) => self.purge = !self.purge,
@@ -305,7 +303,7 @@ impl Ui {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         let (w, h) = (rc.right, rc.bottom);
-        if self.buf.as_ref().is_none_or(|b| b.w != w || b.h != h) {
+        if self.buf.as_ref().is_none_or(|b| b.size() != (w, h)) {
             self.buf = Buffer::new(w, h);
         }
         let Some(mut b) = self.buf.take() else { return };
@@ -324,7 +322,7 @@ impl Ui {
         }
         // Cross-fade from the previous page.
         if let Some(prev) = self.prev.as_mut() {
-            if self.page_t.running() && prev.w == w && prev.h == h {
+            if self.page_t.running() && prev.size() == (w, h) {
                 let a = ((1.0 - e) * 255.0) as u32;
                 for (d, &o) in b.px().iter_mut().zip(prev.px().iter()) {
                     let ch = |sh: u32| ((((o >> sh) & 0xFF) * a + ((*d >> sh) & 0xFF) * (255 - a)) / 255) << sh;
@@ -519,7 +517,8 @@ impl Ui {
                     };
                     let tag = if r.prerelease { format!("{tag} (pre-release)") } else { tag.to_string() };
                     b.text(&tag, nf, c, rect(rr.left + self.px(100.0), yy, self.px(300.0), row_h), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                    b.text("Install", nf, t.accent, rect(rr.right - self.px(90.0), yy, self.px(78.0), row_h), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    let action = if r.can_install() { "Install" } else { "Open GitHub" };
+                    b.text(action, nf, t.accent, rect(rr.right - self.px(90.0), yy, self.px(78.0), row_h), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                     self.hits.add(rr, id);
                     yy += row_h;
                 }
@@ -676,6 +675,10 @@ impl Ui {
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_CREATE => {
+                window_results::open(hwnd);
+                LRESULT(0)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -693,8 +696,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_WORK => {
-                let w = *Box::from_raw(lp.0 as *mut Work);
-                with(|u| u.on_work(w));
+                if let Some(work) = window_results::take(hwnd, msg, wp) {
+                    with(|u| u.on_work(work));
+                }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -781,6 +785,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_DESTROY => {
+                window_results::close(hwnd);
                 PostQuitMessage(0);
                 LRESULT(0)
             }

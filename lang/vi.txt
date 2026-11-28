@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = Nền phía sau ch�
 Icons above percentages (narrower) = Biểu tượng trên phần trăm (hẹp hơn)
 Battery history = Lịch sử pin
 Battery level, last {range} = Mức pin, {range} gần nhất
+BatteryHub {new} is available. Open GitHub to download the setup manually? = Đã có BatteryHub {new}. Mở GitHub để tải trình cài đặt theo cách thủ công?
 Battery life = Thời lượng pin
 Battery voltage = Điện áp pin
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = BatteryHub giờ hiển thị một biểu tượng cho mỗi thiết bị trong vùng thông báo, với mức pin vẽ trong biểu tượng.\n\nWindows sắp xếp các biểu tượng này như mọi biểu tượng khác: kéo để đổi thứ tự, hoặc chuyển chúng vào hay ra khỏi vùng biểu tượng ẩn. Nếu không thấy, hãy mở Cài đặt > Cá nhân hóa > Thanh tác vụ > Các biểu tượng khay hệ thống khác và bật BatteryHub.

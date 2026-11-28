@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = Háttér a tálca sz
 Icons above percentages (narrower) = Ikonok a százalékértékek felett (keskenyebb)
 Battery history = Akkumulátor-előzmények
 Battery level, last {range} = Akkumulátorszint, utolsó {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = Elérhető a BatteryHub {new}. Megnyitod a GitHubot a telepítő kézi letöltéséhez?
 Battery life = Akkumulátor-üzemidő
 Battery voltage = Akkumulátorfeszültség
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = A BatteryHub mostantól eszközönként egy ikont mutat az értesítési területen, a töltöttséggel az ikonban.\n\nA Windows ezeket az ikonokat is úgy helyezi el, mint a többit: húzással átrendezheted őket, vagy áthelyezheted őket a rejtett ikonok területére vagy onnan ki. Ha nem látod őket, nyisd meg a Gépház > Személyre szabás > Tálca > Egyéb tálcaikonok részt, és kapcsold be a BatteryHubot.

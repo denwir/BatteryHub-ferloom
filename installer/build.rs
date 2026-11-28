@@ -8,6 +8,7 @@ fn main() {
     let p = std::path::Path::new(&dir).join("batteryhub-taskbar.exe");
     assert!(p.exists(), "missing payload file {}", p.display());
     println!("cargo:rerun-if-changed={}", p.display());
-    let res = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("..").join("res");
-    resources::embed(&res.canonicalize().unwrap(), "BatteryHub Setup");
+    let manifest_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let res = manifest_dir.parent().unwrap().join("res");
+    resources::embed(&res, "BatteryHub Setup");
 }

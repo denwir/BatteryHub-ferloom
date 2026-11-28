@@ -234,20 +234,36 @@ impl Drop for Fonts {
 
 /// A 32-bit bitmap selected into a memory DC: shapes are written straight into its pixels, text
 /// is drawn with GDI. Opaque (the window shows it with BitBlt).
+///
+/// ```compile_fail,E0616
+/// use batteryhub::gui::Buffer;
+/// let mut buffer = Buffer::new(2, 2).unwrap();
+/// buffer.w = 3;
+/// ```
 pub struct Buffer {
-    pub dc: HDC,
+    pub(crate) dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u32,
-    pub w: i32,
-    pub h: i32,
+    pixel_len: usize,
+    w: i32,
+    h: i32,
 }
 
 impl Buffer {
     pub fn new(w: i32, h: i32) -> Option<Self> {
         let (w, h) = (w.max(1), h.max(1));
+        let pixel_len = (w as usize).checked_mul(h as usize)?;
+        let byte_len = pixel_len.checked_mul(size_of::<u32>())?;
+        if byte_len > isize::MAX as usize {
+            return None;
+        }
+        let image_size = u32::try_from(byte_len).ok()?;
         unsafe {
             let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -256,29 +272,42 @@ impl Buffer {
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
+                    biSizeImage: image_size,
                     ..Default::default()
                 },
                 ..Default::default()
             };
             let mut bits: *mut c_void = std::ptr::null_mut();
-            match CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(bmp) if !bits.is_null() => {
-                    let old = SelectObject(dc, HGDIOBJ(bmp.0));
-                    SetBkMode(dc, TRANSPARENT);
-                    Some(Buffer { dc, bmp, old, bits: bits.cast(), w, h })
-                }
-                _ => {
-                    let _ = DeleteDC(dc);
-                    None
-                }
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                return None;
             }
+            let old = SelectObject(dc, HGDIOBJ(bmp.0));
+            if old.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            SetBkMode(dc, TRANSPARENT);
+            let bits = bits.cast::<u32>();
+            bits.write_bytes(0, pixel_len);
+            Some(Buffer { dc, bmp, old, bits, pixel_len, w, h })
         }
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.w, self.h)
     }
 
     pub fn px(&mut self) -> &mut [u32] {
         unsafe {
             let _ = GdiFlush();
-            std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize)
+            std::slice::from_raw_parts_mut(self.bits, self.pixel_len)
         }
     }
 
@@ -657,6 +686,19 @@ pub fn earbuds_icon(size: i32, left_on: bool, right_on: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dib_pixels_match_the_allocated_size() {
+        for (width, height, expected) in [(0, -1, (1, 1)), (7, 3, (7, 3)), (1920, 1080, (1920, 1080))] {
+            let mut buffer = Buffer::new(width, height).unwrap();
+            assert_eq!(buffer.size(), expected);
+            let pixels = buffer.px();
+            assert_eq!(pixels.len(), expected.0 as usize * expected.1 as usize);
+            assert_eq!(*pixels.last().unwrap(), 0);
+            *pixels.last_mut().unwrap() = u32::MAX;
+        }
+        assert!(Buffer::new(i32::MAX, i32::MAX).is_none());
+    }
 
     #[test]
     fn tween_reaches_target() {

@@ -5,10 +5,8 @@
 //!  * every release asset must come from `https://github.com/<REPO>/releases/download/`, and
 //!    every redirect must stay on HTTPS and on GitHub's own hosts;
 //!  * the release must have SHA256SUMS.txt listing the setup, and the setup's SHA-256 must match;
-//!  * when this build carries a release-signing public key (see scripts/new-signing-key.ps1),
-//!    SHA256SUMS.txt must also carry a valid ECDSA P-256 signature (SHA256SUMS.txt.sig) made with
-//!    the matching private key. Checksums from the same place as the file only catch a broken
-//!    download; the signature also catches a release someone else uploaded;
+//!  * SHA256SUMS.txt must carry a valid ECDSA P-256 signature (SHA256SUMS.txt.sig) from the
+//!    publisher key pinned in this build. Builds without a key offer manual downloads;
 //!  * the downloaded file stays open, with writing and deleting denied, from the hash check until
 //!    the setup has started, so it cannot be swapped in between.
 //!
@@ -16,6 +14,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
+use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::core::{HSTRING, PCWSTR};
@@ -27,8 +26,8 @@ const SETUP_PREFIX: &str = "BatteryHub-Taskbar-Setup-";
 /// Largest download accepted (the setup is about 1 MB).
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Public key (X || Y, 64 bytes, hex) of the release-signing key, set at build time from
-/// `release-signing.pub` when that file exists. None: releases are checked with SHA-256 only.
-const RELEASE_KEY_HEX: Option<&str> = option_env!("BH_RELEASE_KEY");
+/// `release-signing.pub` when that file exists.
+const RELEASE_KEY_HEX: &str = env!("BH_RELEASE_KEY");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -41,6 +40,13 @@ pub struct Release {
     pub page_url: String,
     /// Published as a pre-release on GitHub.
     pub prerelease: bool,
+}
+
+impl Release {
+    /// Whether this release can be offered for in-app installation. Download still verifies the signature.
+    pub fn can_install(&self) -> bool {
+        release_key().is_some() && self.sums_url.is_some() && self.sig_url.is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -119,7 +125,7 @@ fn parse_release(json: &str) -> Option<Release> {
         return None;
     }
     let page_url = json_string(json, "html_url")
-        .filter(|u| u.starts_with(&format!("https://github.com/{REPO}/releases/")))
+        .filter(|u| u.starts_with(&format!("https://github.com/{REPO}/releases/")) && https_target(u).is_ok())
         .unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest"));
     let urls: Vec<String> = json_strings(json, "browser_download_url").into_iter().filter(|u| is_release_asset(u)).collect();
     let setup_url = urls.iter().find(|u| file_name(u).starts_with(SETUP_PREFIX) && u.ends_with(".exe"))?.clone();
@@ -202,25 +208,7 @@ impl Verified {
 /// Downloads the setup of `r`, verifies it (see the module notes) and returns it, locked, from a
 /// new folder under %TEMP%.
 pub fn download(r: &Release) -> Result<Verified, String> {
-    if !is_release_asset(&r.setup_url) {
-        return Err("the release's setup is not on this project's GitHub release page".into());
-    }
-    let sums_url = r.sums_url.as_ref().ok_or("the release has no SHA256SUMS.txt, so the setup cannot be verified - it was not started")?;
-    let sums_raw = http_get(sums_url)?;
-    if let Some(key) = release_key() {
-        let sig_url = r.sig_url.as_ref().ok_or("the release is not signed (no SHA256SUMS.txt.sig) - the setup was not started")?;
-        let sig = http_get(sig_url)?;
-        if !verify_signature(&sums_raw, &decode_sig(&sig).ok_or("the release signature is damaged")?, &key) {
-            return Err("the release signature does not match this program's release key - the setup was not started".into());
-        }
-    }
-    let sums = String::from_utf8_lossy(&sums_raw).to_string();
-    let expected = expected_hash(&sums, &r.setup_name).ok_or("the release's SHA256SUMS.txt does not list the setup")?;
-    let data = http_get(&r.setup_url)?;
-    let actual = sha256_hex(&data)?;
-    if actual != expected {
-        return Err(format!("checksum mismatch (expected {expected}, got {actual}) - the setup was not started"));
-    }
+    let (data, expected) = verified_setup(r, release_key(), http_get)?;
     // A fresh folder per download (no fixed, guessable path).
     let dir = std::env::temp_dir().join(format!("BatteryHub-Update-{}-{}", std::process::id(), crate::history::now_secs()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -233,6 +221,37 @@ pub fn download(r: &Release) -> Result<Verified, String> {
         return Err("the saved setup changed after it was verified - it was not started".into());
     }
     Ok(Verified { path, _lock: lock })
+}
+
+fn verified_setup(
+    r: &Release,
+    key: Option<[u8; 64]>,
+    mut fetch: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(Vec<u8>, String), String> {
+    let key = key.ok_or("this build has no publisher key; download the setup manually from GitHub")?;
+    if !is_release_asset(&r.setup_url) || r.setup_name != file_name(&r.setup_url) {
+        return Err("the release's setup is not on this project's GitHub release page".into());
+    }
+    let sums_url = r.sums_url.as_ref().ok_or("the release has no SHA256SUMS.txt, so the setup cannot be verified - it was not started")?;
+    let sig_url = r.sig_url.as_ref().ok_or("the release is not signed (no SHA256SUMS.txt.sig) - the setup was not started")?;
+    if !is_release_asset(sums_url) || !is_release_asset(sig_url)
+        || file_name(sums_url) != "SHA256SUMS.txt" || file_name(sig_url) != "SHA256SUMS.txt.sig"
+    {
+        return Err("the signed checksums are not on this project's GitHub release page".into());
+    }
+    let sums_raw = fetch(sums_url)?;
+    let sig = fetch(sig_url)?;
+    if !verify_signature(&sums_raw, &decode_sig(&sig).ok_or("the release signature is damaged")?, &key) {
+        return Err("the release signature does not match this program's release key - the setup was not started".into());
+    }
+    let sums = String::from_utf8_lossy(&sums_raw);
+    let expected = expected_hash(&sums, &r.setup_name).ok_or("the release's SHA256SUMS.txt does not list the setup")?;
+    let data = fetch(&r.setup_url)?;
+    let actual = sha256_hex(&data)?;
+    if actual != expected {
+        return Err(format!("checksum mismatch (expected {expected}, got {actual}) - the setup was not started"));
+    }
+    Ok((data, expected))
 }
 
 /// Opens `path` for reading with only read sharing: no one can write, rename or delete it.
@@ -258,7 +277,7 @@ pub fn sha256_hex(data: &[u8]) -> Result<String, String> {
 
 fn hex_bytes(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
-    if !s.len().is_multiple_of(2) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
@@ -266,7 +285,7 @@ fn hex_bytes(s: &str) -> Option<Vec<u8>> {
 
 /// The release-signing public key (X || Y) built into this program, if any.
 pub fn release_key() -> Option<[u8; 64]> {
-    RELEASE_KEY_HEX.and_then(hex_bytes).and_then(|v| v.try_into().ok())
+    hex_bytes(RELEASE_KEY_HEX).and_then(|v| v.try_into().ok())
 }
 
 /// SHA256SUMS.txt.sig: the 64-byte signature (r || s), raw or as hex text.
@@ -314,14 +333,72 @@ pub fn trusted_host(host: &str) -> bool {
     h == "github.com" || h == "api.github.com" || h.ends_with(".githubusercontent.com") || h == "githubusercontent.com"
 }
 
-/// HTTPS GET. Redirects are followed by WinHTTP but never to plain HTTP, and the final address
-/// must be on one of GitHub's hosts. Errors on non-200 answers and on bodies over MAX_BODY.
-pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
+const MAX_HTTP_STRING_BYTES: u32 = 64 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+fn https_target(url: &str) -> Result<(&str, String), String> {
     let rest = url.strip_prefix("https://").ok_or("only https URLs are used")?;
-    let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
-    if !trusted_host(host) {
-        return Err(format!("{host} is not one of GitHub's hosts"));
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '#')) {
+        return Err("invalid character in the download URL".into());
     }
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (host, path) = rest.split_at(end);
+    if !host.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')) || !trusted_host(host) {
+        return Err("the download address is not on a GitHub host".into());
+    }
+    let path = if path.starts_with('/') { path.into() } else { format!("/{path}") };
+    Ok((host, path))
+}
+
+fn redirect_target(host: &str, location: &str) -> Result<String, String> {
+    let url = if location.starts_with('/') && !location.starts_with("//") { format!("https://{host}{location}") } else { location.to_string() };
+    https_target(&url)?;
+    Ok(url)
+}
+
+fn query_http_string(
+    name: &str,
+    mut query: impl FnMut(Option<&mut [u16]>, &mut u32) -> windows::core::Result<()>,
+) -> Result<String, String> {
+    let mut bytes = 0;
+    match query(None, &mut bytes) {
+        Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+        Err(e) => return Err(format!("cannot query {name}: {e}")),
+        Ok(()) => return Err(format!("missing length for {name}")),
+    }
+    if !(2..=MAX_HTTP_STRING_BYTES).contains(&bytes) || bytes % 2 != 0 {
+        return Err(format!("invalid length for {name}"));
+    }
+    let mut buf = vec![0u16; bytes as usize / 2];
+    query(Some(&mut buf), &mut bytes).map_err(|e| format!("cannot query {name}: {e}"))?;
+    if bytes % 2 != 0 || bytes as usize / 2 > buf.len() {
+        return Err(format!("invalid length for {name}"));
+    }
+    let value = String::from_utf16(&buf[..bytes as usize / 2]).map_err(|_| format!("invalid UTF-16 in {name}"))?;
+    Ok(value.trim_end_matches('\0').to_string())
+}
+
+fn checked_response<T>(
+    expected_host: &str,
+    final_url: impl FnOnce() -> Result<String, String>,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let url = final_url()?;
+    let (actual_host, _) = https_target(&url)?;
+    if !actual_host.eq_ignore_ascii_case(expected_host) {
+        return Err("WinHTTP returned a different response host".into());
+    }
+    read()
+}
+
+enum Response {
+    Body(Vec<u8>),
+    Redirect(String),
+}
+
+/// HTTPS GET. Every redirect stays on an allowed GitHub host. Errors on non-200 answers and on bodies over MAX_BODY.
+pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
+    https_target(url)?;
     unsafe {
         let session = Handle(WinHttpOpen(
             &HSTRING::from(format!("BatteryHub/{}", crate::install::VERSION)),
@@ -334,70 +411,86 @@ pub fn http_get(url: &str) -> Result<Vec<u8>, String> {
             return Err("WinHTTP is not available".into());
         }
         let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
-        // Never follow a redirect from HTTPS to HTTP (also WinHTTP's default; set explicitly).
-        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-        let _ = WinHttpSetOption(Some(session.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy.to_le_bytes()));
-        let connect = Handle(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0));
-        if connect.0.is_null() {
-            return Err(format!("cannot reach {host}"));
-        }
-        let request = Handle(WinHttpOpenRequest(
-            connect.0,
-            &HSTRING::from("GET"),
-            &HSTRING::from(path.as_str()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        ));
-        if request.0.is_null() {
-            return Err("cannot create the request".into());
-        }
-        let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
-        let _ = WinHttpAddRequestHeaders(request.0, &headers, WINHTTP_ADDREQ_FLAG_ADD);
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| format!("no connection ({})", e.message()))?;
-        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| format!("no answer ({})", e.message()))?;
-        // Where the redirects ended.
-        let mut buf = vec![0u16; 2048];
-        let mut len = (buf.len() * 2) as u32;
-        if WinHttpQueryOption(request.0, WINHTTP_OPTION_URL, Some(buf.as_mut_ptr().cast()), &mut len).is_ok() {
-            let final_url = String::from_utf16_lossy(&buf[..(len as usize / 2).min(buf.len())]);
-            let final_url = final_url.trim_end_matches('\0');
-            let ok = final_url.strip_prefix("https://").and_then(|r| r.split(['/', ':']).next()).is_some_and(trusted_host);
-            if !ok {
-                return Err(format!("the download was redirected to an unexpected address ({final_url})"));
+        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(Some(session.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy.to_le_bytes()))
+            .map_err(|e| format!("cannot disable automatic redirects: {e}"))?;
+        let mut url = url.to_string();
+        for hop in 0..=MAX_REDIRECTS {
+            let (host, path) = https_target(&url)?;
+            let connect = Handle(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0));
+            if connect.0.is_null() {
+                return Err(format!("cannot reach {host}"));
+            }
+            let request = Handle(WinHttpOpenRequest(
+                connect.0,
+                windows::core::w!("GET"),
+                &HSTRING::from(path),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            ));
+            if request.0.is_null() {
+                return Err("cannot create the request".into());
+            }
+            let headers: Vec<u16> = "Accept: application/vnd.github+json\r\n".encode_utf16().collect();
+            let _ = WinHttpAddRequestHeaders(request.0, &headers, WINHTTP_ADDREQ_FLAG_ADD);
+            WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| format!("no connection ({})", e.message()))?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| format!("no answer ({})", e.message()))?;
+            let response = checked_response(
+                host,
+                || query_http_string("the response URL", |buf, len| {
+                    WinHttpQueryOption(request.0, WINHTTP_OPTION_URL, buf.map(|b| b.as_mut_ptr().cast()), len)
+                }),
+                || {
+                    let mut status = 0u32;
+                    let mut len = 4u32;
+                    WinHttpQueryHeaders(
+                        request.0,
+                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        PCWSTR::null(),
+                        Some((&mut status as *mut u32).cast()),
+                        &mut len,
+                        std::ptr::null_mut(),
+                    ).map_err(|e| format!("cannot query HTTP status: {e}"))?;
+                    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                        if hop == MAX_REDIRECTS {
+                            return Err("too many GitHub redirects".into());
+                        }
+                        let location = query_http_string("the redirect location", |buf, len| {
+                            WinHttpQueryHeaders(
+                                request.0, WINHTTP_QUERY_LOCATION, PCWSTR::null(), buf.map(|b| b.as_mut_ptr().cast()), len, std::ptr::null_mut(),
+                            )
+                        })?;
+                        return redirect_target(host, &location).map(Response::Redirect);
+                    }
+                    if status != 200 {
+                        return Err(if status == 404 { "no release found".into() } else { format!("HTTP {status}") });
+                    }
+                    let mut body = Vec::new();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let mut read = 0u32;
+                        WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read).map_err(|e| e.message().to_string())?;
+                        if read == 0 {
+                            return Ok(Response::Body(body));
+                        }
+                        if body.len() + read as usize > MAX_BODY {
+                            return Err("the download is far larger than expected - stopped".into());
+                        }
+                        body.extend_from_slice(&buf[..read as usize]);
+                    }
+                },
+            )?;
+            match response {
+                Response::Redirect(next) => url = next,
+                Response::Body(body) => return Ok(body),
             }
         }
-        let mut status = 0u32;
-        let mut len = 4u32;
-        let mut index = 0u32;
-        let _ = WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status as *mut u32 as *mut c_void),
-            &mut len,
-            &mut index,
-        );
-        if status != 200 {
-            return Err(if status == 404 { "no release found".into() } else { format!("HTTP {status}") });
-        }
-        let mut body = Vec::new();
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let mut read = 0u32;
-            WinHttpReadData(request.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read).map_err(|e| e.message().to_string())?;
-            if read == 0 {
-                break;
-            }
-            if body.len() + read as usize > MAX_BODY {
-                return Err("the download is far larger than expected - stopped".into());
-            }
-            body.extend_from_slice(&buf[..read as usize]);
-        }
-        Ok(body)
     }
+    Err("too many GitHub redirects".into())
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -461,8 +554,75 @@ mod tests {
     fn a_release_without_checksums_is_never_installed() {
         let mut r = parse_release(SAMPLE).unwrap();
         r.sums_url = None;
-        let err = download(&r).err().unwrap();
+        let err = verified_setup(&r, Some([0; 64]), |_| panic!("incomplete release")).unwrap_err();
         assert!(err.contains("SHA256SUMS"), "{err}");
+    }
+
+    #[test]
+    fn setup_requires_a_pinned_key_and_a_matching_signature_before_download() {
+        let mut release = parse_release(SAMPLE).unwrap();
+        release.sig_url = Some(format!("{}.sig", release.sums_url.as_ref().unwrap()));
+        let payload = b"test setup";
+        let hash = sha256_hex(payload).unwrap();
+        let sums = format!("{hash}  {}\n", release.setup_name);
+        let (key, signature) = sign_for_test(sums.as_bytes());
+
+        assert!(verified_setup(&release, None, |_| panic!("no publisher key")).unwrap_err().contains("publisher key"));
+        let mut unsigned = release.clone();
+        unsigned.sig_url = None;
+        assert!(verified_setup(&unsigned, Some(key), |_| panic!("no signature")).unwrap_err().contains("not signed"));
+        let mut bad_signature = signature.clone();
+        bad_signature[0] ^= 1;
+        for (sig, accepted) in [(bad_signature, false), (signature, true)] {
+            let mut fetched_setup = false;
+            let result = verified_setup(&release, Some(key), |url| {
+                if url == release.setup_url {
+                    fetched_setup = true;
+                    Ok(payload.to_vec())
+                } else if Some(url) == release.sums_url.as_deref() {
+                    Ok(sums.as_bytes().to_vec())
+                } else {
+                    assert_eq!(Some(url), release.sig_url.as_deref());
+                    Ok(sig.clone())
+                }
+            });
+            assert_eq!(fetched_setup, accepted);
+            if accepted {
+                assert_eq!(result.unwrap(), (payload.to_vec(), hash.clone()));
+            } else {
+                assert!(result.unwrap_err().contains("does not match"));
+            }
+        }
+    }
+
+    #[test]
+    fn response_url_failure_prevents_read_and_long_urls_are_supported() {
+        let get_url = || query_http_string("response URL", |_, _| Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32))));
+        assert!(checked_response("github.com", get_url, || -> Result<(), String> { panic!("body must not be read") }).is_err());
+
+        let url = format!("https://release-assets.githubusercontent.com/{}", "a".repeat(6000));
+        let data: Vec<u16> = url.encode_utf16().chain([0]).collect();
+        let get_url = || query_http_string("response URL", |buf, bytes| {
+            *bytes = (data.len() * 2) as u32;
+            match buf {
+                Some(buf) => {
+                    buf.copy_from_slice(&data);
+                    Ok(())
+                }
+                None => Err(windows::core::Error::from_hresult(ERROR_INSUFFICIENT_BUFFER.to_hresult())),
+            }
+        });
+        assert_eq!(checked_response("release-assets.githubusercontent.com", get_url, || Ok(vec![42])), Ok(vec![42]));
+        assert!(checked_response("github.com", get_url, || -> Result<(), String> { panic!("body must not be read") }).is_err());
+    }
+
+    #[test]
+    fn redirect_location_is_checked_before_following() {
+        assert_eq!(redirect_target("github.com", "/new").unwrap(), "https://github.com/new");
+        assert!(redirect_target("github.com", "https://release-assets.githubusercontent.com/file?signature=ok").is_ok());
+        for location in ["http://github.com/file", "//example.com/file", "https://github.com@example.com/file", "https://github.com:443@example.com/file"] {
+            assert!(redirect_target("github.com", location).is_err());
+        }
     }
 
     #[test]
@@ -489,14 +649,11 @@ mod tests {
         assert_eq!(sha256_hex(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
-    #[test]
-    fn signatures_verify_and_tampering_is_caught() {
-        // A throw-away key made here: sign with it, verify with its public half.
+    fn sign_for_test(data: &[u8]) -> ([u8; 64], Vec<u8>) {
         unsafe {
             let mut k = BCRYPT_KEY_HANDLE::default();
             BCryptGenerateKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, &mut k, 256, 0).ok().unwrap();
             BCryptFinalizeKeyPair(k, 0).ok().unwrap();
-            let data = b"0123  BatteryHub-Taskbar-Setup-v9.exe\n";
             let hash = sha256(data).unwrap();
             let mut sig = vec![0u8; 64];
             let mut n = 0u32;
@@ -504,15 +661,22 @@ mod tests {
             let mut blob = vec![0u8; 8 + 64];
             BCryptExportKey(k, None, BCRYPT_ECCPUBLIC_BLOB, Some(&mut blob), &mut n, 0).ok().unwrap();
             let _ = BCryptDestroyKey(k);
-            let key: [u8; 64] = blob[8..72].try_into().unwrap();
-            assert!(verify_signature(data, &sig, &key));
-            assert!(!verify_signature(b"0123  BatteryHub-Taskbar-Setup-v6.exe\n", &sig, &key));
-            let mut bad = sig.clone();
-            bad[5] ^= 1;
-            assert!(!verify_signature(data, &bad, &key));
-            let hex: String = sig.iter().map(|b| format!("{b:02x}")).collect();
-            assert_eq!(decode_sig(hex.as_bytes()), Some(sig));
+            (blob[8..72].try_into().unwrap(), sig)
         }
+    }
+
+    #[test]
+    fn signatures_verify_and_tampering_is_caught() {
+        let data = b"0123  BatteryHub-Taskbar-Setup-v9.exe\n";
+        let (key, sig) = sign_for_test(data);
+        assert!(verify_signature(data, &sig, &key));
+        assert!(!verify_signature(b"0123  BatteryHub-Taskbar-Setup-v6.exe\n", &sig, &key));
+        let mut bad = sig.clone();
+        bad[5] ^= 1;
+        assert!(!verify_signature(data, &bad, &key));
+        let hex: String = sig.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(decode_sig(hex.as_bytes()), Some(sig));
+        assert_eq!(decode_sig("€a".as_bytes()), None);
     }
 
     #[test]

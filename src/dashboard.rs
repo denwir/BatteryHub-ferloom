@@ -530,7 +530,7 @@ impl Dash {
 
     fn render(&mut self) {
         let (w, h) = self.client();
-        if self.base.as_ref().is_none_or(|b| b.w != w || b.h != h) {
+        if self.base.as_ref().is_none_or(|b| b.size() != (w, h)) {
             self.base = Buffer::new(w, h);
             self.overlay = None;
         }
@@ -1310,7 +1310,7 @@ impl Dash {
         // The area covers the plot plus room for the label box.
         let area = RECT { left: (plot.left - pad).max(0), top: plot.top - self.px(4.0), right: plot.right + self.px(4.0), bottom: plot.bottom + self.px(4.0) };
         let (aw, ah) = (area.right - area.left, area.bottom - area.top);
-        if self.overlay.as_ref().is_none_or(|o| o.w != aw || o.h != ah) {
+        if self.overlay.as_ref().is_none_or(|o| o.size() != (aw, ah)) {
             self.overlay = Buffer::new(aw, ah);
         }
         let x = m.x.clamp(plot.left, plot.right);

@@ -13,11 +13,16 @@ fn main() {
     // updater only starts setups whose SHA256SUMS.txt carries a valid signature from it.
     let key = root.join("release-signing.pub");
     println!("cargo:rerun-if-changed={}", key.display());
-    if let Ok(hex) = std::fs::read_to_string(&key) {
-        let hex = hex.trim();
-        assert!(hex.len() == 128 && hex.chars().all(|c| c.is_ascii_hexdigit()), "release-signing.pub must hold 64 bytes (X || Y) as hex");
-        println!("cargo:rustc-env=BH_RELEASE_KEY={hex}");
-    }
+    let hex = match std::fs::read_to_string(&key) {
+        Ok(hex) => {
+            let hex = hex.trim();
+            assert!(hex.len() == 128 && hex.bytes().all(|b| b.is_ascii_hexdigit()), "release-signing.pub must hold 64 bytes (X || Y) as hex");
+            hex.to_owned()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => panic!("cannot read {}: {e}", key.display()),
+    };
+    println!("cargo:rustc-env=BH_RELEASE_KEY={hex}");
     let dir = root.join("res");
     resources::embed(&dir, "BatteryHub - battery levels of wireless devices");
 }

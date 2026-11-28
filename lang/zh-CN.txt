@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = 任务栏文字背�
 Icons above percentages (narrower) = 图标显示在百分比上方（更窄）
 Battery history = 电池历史
 Battery level, last {range} = 电量，最近 {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = BatteryHub {new} 已发布。要打开 GitHub 手动下载安装程序吗？
 Battery life = 续航
 Battery voltage = 电池电压
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = BatteryHub 现在为每个设备在通知区域显示一个图标，图标中显示电量。\n\nWindows 会像其他图标一样排列这些图标：拖动可调整顺序，也可以移入或移出隐藏图标区域。如果看不到，请打开 设置 > 个性化 > 任务栏 > 其他系统托盘图标，并开启 BatteryHub。

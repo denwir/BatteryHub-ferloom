@@ -6464,19 +6464,6 @@ impl App {
 static UPDATE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const UPDATE_TITLE: &str = "BatteryHub - Check for updates";
 
-/// Runs `work` on a worker thread and posts its boxed result to `hwnd` as `msg`.
-fn post_from_thread<T: Send + 'static>(hwnd: HWND, msg: u32, work: impl FnOnce() -> T + Send + 'static) {
-    let h = hwnd.0 as usize;
-    std::thread::spawn(move || {
-        let ptr = Box::into_raw(Box::new(work()));
-        unsafe {
-            if PostMessageW(Some(HWND(h as *mut c_void)), msg, WPARAM(0), LPARAM(ptr as isize)).is_err() {
-                drop(Box::from_raw(ptr));
-            }
-        }
-    });
-}
-
 /// The running check was started automatically: only "a new update is available" is shown.
 static UPDATE_SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The running download is a silent install: no message boxes, the setup runs without a window.
@@ -6487,7 +6474,7 @@ fn check_for_updates(main: HWND, silent: bool) {
         return;
     }
     UPDATE_SILENT.store(silent, std::sync::atomic::Ordering::Relaxed);
-    post_from_thread(main, WM_UPDATE_CHECKED, batteryhub::update::check);
+    batteryhub::window_results::spawn(main, WM_UPDATE_CHECKED, batteryhub::update::check);
 }
 
 fn message(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
@@ -6534,10 +6521,20 @@ fn on_update_checked(main: HWND, check: batteryhub::update::Check) {
                 MB_OK | MB_ICONWARNING,
             );
         }
+        Check::Available(r) if !r.can_install() => {
+            UPDATE_BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
+            let text = trf(
+                "BatteryHub {new} is available. Open GitHub to download the setup manually?",
+                &[("new", &label_of(&r.version))],
+            );
+            if message(main, &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
+                open_url(&r.page_url);
+            }
+        }
         // Automatic check with "Install updates silently": download and install, show nothing.
         Check::Available(r) if silent && silent_install() => {
             UPDATE_QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
-            post_from_thread(main, WM_UPDATE_DOWNLOADED, move || batteryhub::update::download(&r));
+            batteryhub::window_results::spawn(main, WM_UPDATE_DOWNLOADED, move || batteryhub::update::download(&r));
         }
         Check::Available(r) => {
             let text = trf(
@@ -6545,7 +6542,7 @@ fn on_update_checked(main: HWND, check: batteryhub::update::Check) {
                 &[("current", &version_label()), ("new", &label_of(&r.version))],
             );
             if message(main, &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                post_from_thread(main, WM_UPDATE_DOWNLOADED, move || batteryhub::update::download(&r));
+                batteryhub::window_results::spawn(main, WM_UPDATE_DOWNLOADED, move || batteryhub::update::download(&r));
             } else {
                 UPDATE_BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
             }
@@ -7377,7 +7374,9 @@ unsafe fn show_menu(from: Option<HWND>) {
                 icons.set(settings_menu, ID_AUTO_UPDATE as u32, false, ui::glyph::SYNC);
                 let _ = AppendMenuW(
                     settings_menu,
-                    MF_STRING | check(silent_install()) | if auto_update() { MF_ENABLED } else { MF_GRAYED },
+                    MF_STRING
+                        | check(silent_install())
+                        | if auto_update() && batteryhub::update::release_key().is_some() { MF_ENABLED } else { MF_GRAYED },
                     ID_SILENT_UPDATE,
                     &windows::core::HSTRING::from(tr("Install updates silently")),
                 );
@@ -8536,12 +8535,46 @@ extern "system" fn click_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     }
 }
 
+/// Only for synchronous, same-thread owner-draw callbacks delivered by Win32.
+///
+/// # Safety
+/// After the context checks, the caller relies on Win32 to supply an initialized structure
+/// of the corresponding message type for the duration of the callback.
+unsafe fn handle_menu_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_MENU};
+    if wp.0 != 0 || lp.0 == 0 || !ui::owns_modern_menu(hwnd) || unsafe { InSendMessageEx(None) } != ISMEX_NOSEND {
+        return false;
+    }
+    match msg {
+        WM_MEASUREITEM => {
+            let ptr = lp.0 as *mut MEASUREITEMSTRUCT;
+            if !ptr.is_aligned() {
+                return false;
+            }
+            let data = unsafe { &mut *ptr };
+            if data.CtlType != ODT_MENU {
+                return false;
+            }
+            if let Some((width, height)) = ui::measure_menu_item(hwnd, data.itemData) {
+                data.itemWidth = width;
+                data.itemHeight = height;
+                return true;
+            }
+            false
+        }
+        WM_DRAWITEM => {
+            let ptr = lp.0 as *const DRAWITEMSTRUCT;
+            ptr.is_aligned() && ui::draw_menu_item(hwnd, unsafe { &*ptr })
+        }
+        _ => false,
+    }
+}
+
 extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             // The context menu is owned by the strip with an auto-hiding taskbar (menu_owner).
-            WM_MEASUREITEM if ui::measure_menu_item(lp) => LRESULT(1),
-            WM_DRAWITEM if ui::draw_menu_item(lp) => LRESULT(1),
+            WM_MEASUREITEM | WM_DRAWITEM => LRESULT(handle_menu_message(hwnd, msg, wp, lp) as isize),
             WM_MOUSEMOVE => {
                 with_app(|a| {
                     if a.moving.is_some() {
@@ -8620,8 +8653,12 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
 extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_CREATE => {
+                batteryhub::window_results::open(hwnd);
+                LRESULT(0)
+            }
             WM_POLL_DONE => {
-                let devices = ui::take_result(lp);
+                let Some(devices) = batteryhub::window_results::take(hwnd, msg, wp) else { return LRESULT(0) };
                 with_app(|a| a.on_result(devices));
                 // Hand pages used only during the read (enumeration, Bluetooth, fonts) back to
                 // Windows until the next read, instead of keeping them resident for a minute or more.
@@ -8647,9 +8684,9 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_SYS_DONE => {
                 // The system sensors (CPU, GPU, RAM) read again: sysmon.rs's own thread.
-                // sysmon.rs hands over a boxed list, the same way ui::run_async does.
-                let sensors = *Box::from_raw(lp.0 as *mut Vec<Sensor>);
-                with_app(|a| a.on_sys_result(sensors));
+                if let Some(sensors) = batteryhub::window_results::take(hwnd, msg, wp) {
+                    with_app(|a| a.on_sys_result(sensors));
+                }
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_CARD => {
@@ -8696,7 +8733,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                                 "Update finished.\n\nBatteryHub was updated:  {old}  ->  {new}\n\nYour settings and autostart were kept.",
                                 &[("old", &batteryhub::install::label_of(&old)), ("new", &batteryhub::install::version_label())],
                             );
-                            post_from_thread(hwnd, WM_SHOW_UPDATED, move || text);
+                            batteryhub::window_results::spawn(hwnd, WM_SHOW_UPDATED, move || text);
                         }
                     }
                     TIMER_AUTO_UPDATE => {
@@ -8737,7 +8774,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(1)
             }
             WM_QUICK_DONE => {
-                let devices = ui::take_result(lp);
+                let Some(devices) = batteryhub::window_results::take(hwnd, msg, wp) else { return LRESULT(0) };
                 let ids = QUICK_IDS.with(|q| std::mem::take(&mut *q.borrow_mut()));
                 with_app(|a| a.on_quick_result(devices, &ids));
                 trim_memory();
@@ -8766,18 +8803,21 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_SHOW_UPDATED => {
                 // Shown outside the timer handler, so the app is not borrowed while the box is open.
-                let text = *Box::from_raw(lp.0 as *mut String);
-                message(hwnd, &text, MB_OK | MB_ICONINFORMATION);
+                if let Some(text) = batteryhub::window_results::take::<String>(hwnd, msg, wp) {
+                    message(hwnd, &text, MB_OK | MB_ICONINFORMATION);
+                }
                 LRESULT(0)
             }
             WM_UPDATE_CHECKED => {
-                let check = *Box::from_raw(lp.0 as *mut batteryhub::update::Check);
-                on_update_checked(hwnd, check);
+                if let Some(check) = batteryhub::window_results::take(hwnd, msg, wp) {
+                    on_update_checked(hwnd, check);
+                }
                 LRESULT(0)
             }
             WM_UPDATE_DOWNLOADED => {
-                let result = *Box::from_raw(lp.0 as *mut Result<batteryhub::update::Verified, String>);
-                on_update_downloaded(hwnd, result);
+                if let Some(result) = batteryhub::window_results::take(hwnd, msg, wp) {
+                    on_update_downloaded(hwnd, result);
+                }
                 LRESULT(0)
             }
             WM_TRAY if wp.0 as u32 & 0xF000_0000 == NOTIFY_UID => {
@@ -8801,8 +8841,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 LRESULT(0)
             }
-            WM_MEASUREITEM if ui::measure_menu_item(lp) => LRESULT(1),
-            WM_DRAWITEM if ui::draw_menu_item(lp) => LRESULT(1),
+            WM_MEASUREITEM | WM_DRAWITEM => LRESULT(handle_menu_message(hwnd, msg, wp, lp) as isize),
             WM_COPYDATA => {
                 // From a dashboard: delete a device's measurements (it asked the user already).
                 let cds = &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
@@ -8866,6 +8905,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             WM_DESTROY => {
+                batteryhub::window_results::close(hwnd);
+                batteryhub::sysmon::set_enabled(false);
                 with_app(|a| {
                     a.stop_alerts();
                     a.save_history_now();

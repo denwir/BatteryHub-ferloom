@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = Hintergrund hinter d
 Icons above percentages (narrower) = Symbole über Prozentwerten (schmaler)
 Battery history = Akkuverlauf
 Battery level, last {range} = Akkustand, letzte {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = BatteryHub {new} ist verfügbar. GitHub öffnen, um das Installationsprogramm manuell herunterzuladen?
 Battery life = Akkulaufzeit
 Battery voltage = Akkuspannung
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = BatteryHub zeigt jetzt ein Infobereich-Symbol pro Gerät, mit dem Akkustand im Symbol.\n\nWindows ordnet diese Symbole wie alle anderen an: Ziehe sie, um die Reihenfolge zu ändern, oder verschiebe sie in den Bereich ausgeblendeter Symbole oder heraus. Falls du sie nicht siehst, öffne Einstellungen > Personalisierung > Taskleiste > Andere Infobereichssymbole und schalte BatteryHub ein.

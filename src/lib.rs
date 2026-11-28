@@ -25,6 +25,7 @@ pub mod stats;
 pub mod sysmon;
 pub mod tray_probe;
 pub mod ui;
+pub mod window_results;
 pub mod update;
 pub mod util;
 

@@ -365,7 +365,7 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
 }
 
 /// Installs another release from GitHub (an older or a newer one): its setup is downloaded and
-/// verified like an update (SHA256SUMS.txt, signature when this build has a key) and run silently
+/// verified like an update (publisher signature and SHA256SUMS.txt) and run silently
 /// with the current choices. Its own setup then writes the program, the Settings > Apps entry
 /// (same key, so no duplicate) and the shortcuts; settings and history are kept.
 pub fn install_release(log: &Log, r: &batteryhub::update::Release, c: &Choices, progress: Progress) -> Result<(), String> {

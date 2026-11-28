@@ -36,6 +36,7 @@ Background behind taskbar text (for translucent taskbars) = Fundal în spatele t
 Battery chart on the card = Graficul bateriei în panou
 Battery history = Istoricul bateriei
 Battery level, last {range} = Nivelul bateriei, interval: {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = BatteryHub {new} este disponibil. Deschizi GitHub pentru a descărca manual programul de instalare?
 Battery life = Autonomia bateriei
 Battery only = Doar nivelul bateriei
 Battery only (no history, statistics or forecast) = Doar nivelul bateriei (fără istoric, statistici sau estimări)

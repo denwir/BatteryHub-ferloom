@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = 작업 표시줄 텍
 Icons above percentages (narrower) = 아이콘을 백분율 위에 표시 (폭 줄이기)
 Battery history = 배터리 기록
 Battery level, last {range} = 배터리 잔량, 최근 {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = BatteryHub {new} 버전을 사용할 수 있습니다. 설치 프로그램을 직접 다운로드할 수 있도록 GitHub를 열까요?
 Battery life = 배터리 사용 시간
 Battery voltage = 배터리 전압
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = 이제 BatteryHub는 장치마다 알림 영역 아이콘을 하나씩 표시하며, 아이콘 안에 잔량이 표시됩니다.\n\nWindows가 다른 아이콘과 똑같이 배치합니다. 끌어서 순서를 바꾸거나 숨겨진 아이콘 영역으로 옮기거나 꺼낼 수 있습니다. 보이지 않으면 설정 > 개인 설정 > 작업 표시줄 > 기타 시스템 트레이 아이콘을 열고 BatteryHub를 켜세요.

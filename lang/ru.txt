@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = Фон под тек
 Icons above percentages (narrower) = Значки над процентами (компактный вид)
 Battery history = История батареи
 Battery level, last {range} = Уровень батареи, последние {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = Доступна версия BatteryHub {new}. Открыть GitHub, чтобы скачать установщик вручную?
 Battery life = Время работы
 Battery voltage = Напряжение батареи
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = Теперь BatteryHub показывает по одному значку на устройство в области уведомлений, с уровнем заряда в значке.\n\nWindows размещает эти значки как любые другие: перетаскивайте их, чтобы изменить порядок, или переносите в область скрытых значков и обратно. Если их не видно, откройте Параметры > Персонализация > Панель задач > Другие значки в области уведомлений и включите BatteryHub.

@@ -96,7 +96,7 @@ impl Dlg {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         let (w, h) = (rc.right, rc.bottom);
-        if self.buf.as_ref().is_none_or(|b| b.w != w || b.h != h) {
+        if self.buf.as_ref().is_none_or(|b| b.size() != (w, h)) {
             self.buf = Buffer::new(w, h);
         }
         let Some(mut b) = self.buf.take() else { return };

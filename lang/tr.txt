@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = Görev çubuğu metn
 Icons above percentages (narrower) = Yüzdelerin üzerinde simgeler (daha dar)
 Battery history = Pil geçmişi
 Battery level, last {range} = Pil seviyesi, son {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = BatteryHub {new} hazır. Yükleyiciyi elle indirmek için GitHub açılsın mı?
 Battery life = Pil ömrü
 Battery voltage = Pil voltajı
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = BatteryHub artık her cihaz için bildirim alanında bir simge gösteriyor; seviye simgenin içinde yazılı.\n\nWindows bu simgeleri diğerleri gibi yerleştirir: sırasını değiştirmek için sürükleyin veya gizli simgeler alanına taşıyın ya da oradan çıkarın. Görmüyorsanız Ayarlar > Kişiselleştirme > Görev çubuğu > Diğer sistem tepsisi simgeleri'ni açın ve BatteryHub'ı açık konuma getirin.

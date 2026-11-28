@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = Latar di belakang te
 Icons above percentages (narrower) = Ikon di atas persentase (lebih sempit)
 Battery history = Riwayat baterai
 Battery level, last {range} = Level baterai, {range} terakhir
+BatteryHub {new} is available. Open GitHub to download the setup manually? = BatteryHub {new} tersedia. Buka GitHub untuk mengunduh penginstal secara manual?
 Battery life = Daya tahan baterai
 Battery voltage = Tegangan baterai
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = BatteryHub kini menampilkan satu ikon per perangkat di area notifikasi, dengan level baterai di dalam ikon.\n\nWindows menata ikon ini seperti ikon lainnya: seret untuk mengubah urutan, atau pindahkan ke dalam atau keluar dari area ikon tersembunyi. Jika tidak terlihat, buka Pengaturan > Personalisasi > Taskbar > Ikon baki sistem lainnya dan aktifkan BatteryHub.

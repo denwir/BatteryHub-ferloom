@@ -13,18 +13,19 @@
 //! which draws them in a widget of their own: they are never battery devices.
 #![cfg(windows)]
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{FILETIME, HWND};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use crate::window_results::{self, WindowTarget};
 
 use crate::device::{DeviceKind, DeviceStatus};
 
@@ -39,15 +40,13 @@ pub const LOG_LEN: usize = (5 * 60 * 1000 / INTERVAL_MS) as usize;
 pub const HOT_C: i32 = 80;
 
 /// The window the readings go to and the message they arrive as (set once at start-up).
-static TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
-static TARGET_MSG: AtomicUsize = AtomicUsize::new(0);
+static TARGET: Mutex<Option<(WindowTarget, u32)>> = Mutex::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Remembers where the readings go. Call once, before `set_enabled(true)`.
 pub fn init(hwnd: HWND, msg: u32) {
-    TARGET_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
-    TARGET_MSG.store(msg as usize, Ordering::Relaxed);
+    *TARGET.lock().unwrap() = window_results::target(hwnd).map(|target| (target, msg));
 }
 
 /// One reading of a sensor.
@@ -61,12 +60,15 @@ pub struct Sensor {
 /// Starts or stops the sensor thread.
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);
-    if on && !RUNNING.swap(true, Ordering::SeqCst) {
-        std::thread::spawn(read_loop);
+    if on
+        && let Some((target, msg)) = *TARGET.lock().unwrap()
+        && !RUNNING.swap(true, Ordering::SeqCst)
+    {
+        std::thread::spawn(move || read_loop(target, msg));
     }
 }
 
-fn read_loop() {
+fn read_loop(target: WindowTarget, msg: u32) {
     // (busy, total) 100 ns ticks of the last read, for the load between two reads.
     let mut cpu_prev: Option<(u64, u64)> = None;
     let mut cpu_temp = Pdh::open(CPU_TEMP_COUNTER);
@@ -113,7 +115,7 @@ fn read_loop() {
             items.push(plain(g));
         }
 
-        post(items);
+        target.post(msg, items);
     }
 }
 
@@ -126,20 +128,6 @@ fn sensor(key: &str, name: &str, kind: DeviceKind, percent: i32, temp: Option<i3
         temp: temp.unwrap_or(-1),
         connected: true,
         ..Default::default()
-    }
-}
-
-/// Hands the readings to the taskbar window (the same way the device poll does, see ui.rs).
-fn post(devices: Vec<Sensor>) {
-    let (hwnd, msg) = (TARGET_HWND.load(Ordering::Relaxed), TARGET_MSG.load(Ordering::Relaxed));
-    if hwnd == 0 {
-        return;
-    }
-    let ptr = Box::into_raw(Box::new(devices));
-    unsafe {
-        if PostMessageW(Some(HWND(hwnd as *mut _)), msg as u32, WPARAM(0), LPARAM(ptr as isize)).is_err() {
-            drop(Box::from_raw(ptr));
-        }
     }
 }
 

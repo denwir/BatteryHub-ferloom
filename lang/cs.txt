@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = Pozadí pod textem n
 Icons above percentages (narrower) = Ikony nad procenty (užší zobrazení)
 Battery history = Historie baterie
 Battery level, last {range} = Stav baterie, posledních {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = BatteryHub {new} je k dispozici. Otevřít GitHub a stáhnout instalační program ručně?
 Battery life = Výdrž baterie
 Battery voltage = Napětí baterie
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = BatteryHub teď zobrazuje jednu ikonu v oznamovací oblasti pro každé zařízení, se stavem baterie v ikoně.\n\nWindows tyto ikony umisťuje jako všechny ostatní: přetažením změníte pořadí nebo je přesunete do oblasti skrytých ikon či z ní. Pokud je nevidíte, otevřete Nastavení > Přizpůsobení > Hlavní panel > Další ikony na hlavním panelu a zapněte BatteryHub.

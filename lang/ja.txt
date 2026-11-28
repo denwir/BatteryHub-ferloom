@@ -31,6 +31,7 @@ Background behind taskbar text (for translucent taskbars) = タスクバーの�
 Icons above percentages (narrower) = アイコンをパーセント表示の上に配置（幅を縮小）
 Battery history = バッテリー履歴
 Battery level, last {range} = バッテリー残量、過去 {range}
+BatteryHub {new} is available. Open GitHub to download the setup manually? = BatteryHub {new} が利用可能です。GitHub を開いてインストーラーを手動でダウンロードしますか？
 Battery life = バッテリー持続時間
 Battery voltage = バッテリー電圧
 BatteryHub now shows one notification-area icon per device, with its level drawn in the icon.\n\nWindows places these icons like any other: drag them to reorder, or move them in or out of the hidden-icons area. If you don't see them, open Settings > Personalization > Taskbar > Other system tray icons and turn BatteryHub on. = BatteryHub はデバイスごとに通知領域のアイコンを 1 つ表示し、残量をアイコン内に表示するようになりました。\n\nこれらのアイコンは他のアイコンと同じように Windows が配置します。ドラッグして並べ替えたり、非表示のアイコン領域へ出し入れしたりできます。表示されない場合は、[設定] > [個人用設定] > [タスクバー] > [その他のシステム トレイ アイコン] を開き、BatteryHub をオンにしてください。
