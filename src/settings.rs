@@ -652,6 +652,17 @@ pub fn move_device_settings(settings_key: &str, from: &str, to: &str) {
     }
 }
 
+/// Binds the old product-wide key to one receiver so its history and settings stay in place.
+/// If several receivers were found before a binding existed, the old key remains unassigned.
+pub fn uses_legacy_receiver_key(settings_key: &str, legacy_key: &str, instance_key: &str, only_receiver: bool) -> bool {
+    let Some(k) = inst::create(HKCU, &sub(settings_key, "ReceiverKeys")) else { return false };
+    if let Some(bound) = k.get(legacy_key) {
+        return bound == instance_key;
+    }
+    let binding = if only_receiver { instance_key } else { "multiple" };
+    k.set_string(legacy_key, binding) && only_receiver
+}
+
 fn seen_times(settings_key: &str) -> HashMap<String, u64> {
     inst::open(HKCU, &sub(settings_key, "Seen"), false)
         .map(|k| k.values().into_iter().filter_map(|(n, _, d)| Some((n, u32::from_str_radix(d.trim_start_matches("0x"), 16).ok()? as u64))).collect())
@@ -1274,6 +1285,21 @@ mod tests {
         forget_device(sk, "x");
         assert_eq!(battery_alerts(sk, "x"), Default::default());
         assert!(inst::delete_tree(HKCU, sk));
+    }
+
+    #[test]
+    fn legacy_receiver_binding_is_kept_for_the_original_receiver_only() {
+        let sk = format!(r"Software\BatteryHub-Test-ReceiverKeys-{}", std::process::id());
+        let first = "niceboy:fa02:container:a";
+        let second = "niceboy:fa02:container:b";
+        assert!(uses_legacy_receiver_key(&sk, "niceboy:fa02", first, true));
+        assert!(!uses_legacy_receiver_key(&sk, "niceboy:fa02", second, false));
+        assert!(!uses_legacy_receiver_key(&sk, "niceboy:fa02", second, true));
+        assert!(uses_legacy_receiver_key(&sk, "niceboy:fa02", first, false));
+
+        assert!(!uses_legacy_receiver_key(&sk, "ajazz:5c2f", "ajazz:5c2f:container:a", false));
+        assert!(!uses_legacy_receiver_key(&sk, "ajazz:5c2f", "ajazz:5c2f:container:b", true));
+        assert!(inst::delete_tree(HKCU, &sk));
     }
 
     #[test]

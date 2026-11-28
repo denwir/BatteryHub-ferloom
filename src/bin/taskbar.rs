@@ -5622,6 +5622,7 @@ impl App {
     /// Merges a quick read: only devices behind the receivers in `ids` are updated or removed.
     fn on_quick_result(&mut self, mut fresh: Vec<DeviceStatus>, ids: &[(u16, u16)]) {
         self.polling = false;
+        apply_legacy_receiver_keys(&mut fresh);
         self.canonicalize(&mut fresh);
         self.keep_other_connections(&mut fresh);
         let keys: HashSet<String> = fresh.iter().map(|s| s.key.clone()).collect();
@@ -5633,7 +5634,7 @@ impl App {
             if !ids.contains(&hw) || keys.contains(k) {
                 return true;
             }
-            let present = batteryhub::device::hid_present(hw);
+            let present = batteryhub::device::hid_device_present(&t.status);
             match batteryhub::device::missing_device(Some(hw), present, t.status.grace_sec, t.seen.elapsed().as_secs(), MIN_GRACE_SEC) {
                 Missing::Remove if self.kept.contains(k) => {
                     t.status.asleep = true;
@@ -6228,6 +6229,7 @@ impl App {
     }
 
     fn on_result(&mut self, mut fresh: Vec<DeviceStatus>) {
+        apply_legacy_receiver_keys(&mut fresh);
         fresh.extend(demo_devices());
         self.infer_charging(&mut fresh);
         self.canonicalize(&mut fresh);
@@ -6253,7 +6255,7 @@ impl App {
             if keys.contains(k) {
                 return true;
             }
-            let present = t.status.hw.is_some_and(batteryhub::device::hid_present);
+            let present = batteryhub::device::hid_device_present(&t.status);
             match batteryhub::device::missing_device(t.status.hw, present, t.status.grace_sec, t.seen.elapsed().as_secs(), MIN_GRACE_SEC) {
                 Missing::Remove if self.kept.contains(k) => {
                     t.status.asleep = true;
@@ -6304,8 +6306,22 @@ impl App {
             }
         }
         groups.values().find_map(|keys| {
-            first_unasked_pair(keys, |a, b| !same_device_pair(&links[a], &links[b]) || settings::duplicate_prompt_asked(SETTINGS_KEY, a, b))
+            first_unasked_pair(keys, |a, b| {
+                let receiver = |key: &str| self.devices.get(key).and_then(|t| t.status.receiver.as_ref());
+                let same_receiver_family = receiver(a).zip(receiver(b)).is_some_and(|(a, b)| a.legacy_key == b.legacy_key);
+                same_receiver_family || !same_device_pair(&links[a], &links[b]) || settings::duplicate_prompt_asked(SETTINGS_KEY, a, b)
+            })
         })
+    }
+}
+
+fn apply_legacy_receiver_keys(fresh: &mut [DeviceStatus]) {
+    for status in fresh {
+        if let Some(receiver) = &status.receiver
+            && settings::uses_legacy_receiver_key(SETTINGS_KEY, receiver.legacy_key, &status.key, receiver.only_receiver)
+        {
+            status.key = receiver.legacy_key.into();
+        }
     }
 }
 

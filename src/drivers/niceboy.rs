@@ -51,25 +51,27 @@ fn read(c: &HidColl) -> Option<Reading> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID) {
-        return;
-    }
-    let colls = ctx.find(VID, PID, |c| c.iface == 0 && c.page() == 0x0001 && c.usage() == 0x0000 && c.in_len() == 33 && c.out_len() == 33);
-    let Some(reading) = colls.iter().find_map(read) else { return };
-    let base = DeviceStatus {
-        key: "niceboy:fa02".into(),
-        name: "Wireless mouse (Niceboy MW400 receiver)".into(),
-        kind: DeviceKind::Mouse,
-        via: "2.4 GHz receiver".into(),
-        hw: Some((VID, PID)),
-        grace_sec: 1800,
-        ..Default::default()
-    };
-    let s = match reading {
-        Reading::Asleep => DeviceStatus { asleep: true, ..base },
-        Reading::Level { percent, mv, charging } => DeviceStatus { percent, millivolts: mv, charging, ..base },
-    };
-    ctx.add(s, VID, PID);
+    ctx.poll_receivers(
+        VID,
+        PID,
+        "niceboy:fa02",
+        |c| c.iface == 0 && c.page() == 0x0001 && c.usage() == 0x0000 && c.in_len() == 33 && c.out_len() == 33,
+        |c| {
+            let reading = read(c)?;
+            let base = DeviceStatus {
+                name: "Wireless mouse (Niceboy MW400 receiver)".into(),
+                kind: DeviceKind::Mouse,
+                via: "2.4 GHz receiver".into(),
+                hw: Some((VID, PID)),
+                grace_sec: 1800,
+                ..Default::default()
+            };
+            Some(match reading {
+                Reading::Asleep => DeviceStatus { asleep: true, ..base },
+                Reading::Level { percent, mv, charging } => DeviceStatus { percent, millivolts: mv, charging, ..base },
+            })
+        },
+    );
 }
 
 #[cfg(test)]

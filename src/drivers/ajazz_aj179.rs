@@ -70,30 +70,29 @@ fn read(c: &HidColl) -> Option<Info> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID) {
-        return;
-    }
-    for (page, usage, name) in COLLECTIONS {
-        let colls = ctx.find(VID, PID, |c| {
-            c.iface == IFACE && c.page() == page && c.usage() == usage && c.in_len() as usize == LEN + 1 && c.out_len() as usize == LEN + 1
-        });
-        let Some(info) = colls.iter().find_map(read) else { continue };
-        let base = DeviceStatus {
-            key: "ajazz:5c2f".into(),
-            name: name.into(),
-            kind: DeviceKind::Mouse,
-            via: "2.4 GHz receiver".into(),
-            hw: Some((VID, PID)),
-            grace_sec: 1800,
-            ..Default::default()
-        };
-        let s = match info {
-            Info::Battery(percent, charging, full) => DeviceStatus { percent, charging, full, ..base },
-            Info::Away => DeviceStatus { asleep: true, ..base },
-        };
-        ctx.add(s, VID, PID);
-        return;
-    }
+    let name_for = |c: &HidColl| COLLECTIONS.iter().find(|&&(page, usage, _)| c.page() == page && c.usage() == usage).map(|&(_, _, name)| name);
+    ctx.poll_receivers(
+        VID,
+        PID,
+        "ajazz:5c2f",
+        |c| c.iface == IFACE && c.in_len() as usize == LEN + 1 && c.out_len() as usize == LEN + 1 && name_for(c).is_some(),
+        |c| {
+            let name = name_for(c)?;
+            let info = read(c)?;
+            let base = DeviceStatus {
+                name: name.into(),
+                kind: DeviceKind::Mouse,
+                via: "2.4 GHz receiver".into(),
+                hw: Some((VID, PID)),
+                grace_sec: 1800,
+                ..Default::default()
+            };
+            Some(match info {
+                Info::Battery(percent, charging, full) => DeviceStatus { percent, charging, full, ..base },
+                Info::Away => DeviceStatus { asleep: true, ..base },
+            })
+        },
+    );
 }
 
 #[cfg(test)]

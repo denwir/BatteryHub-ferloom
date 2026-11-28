@@ -1,5 +1,5 @@
 //! Device model and the driver chain (port of devices.h / devices.cpp / drivers.h).
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::drivers;
 use crate::hid::{self, HidColl};
@@ -106,6 +106,15 @@ impl Buds {
     }
 }
 
+/// Identity of a receiver handled by a driver that supports multiple units of one product.
+#[derive(Clone, Debug)]
+pub struct HidReceiver {
+    id: String,
+    pub legacy_key: &'static str,
+    /// Whether the enumeration found just this receiver, even if other receivers would not reply.
+    pub only_receiver: bool,
+}
+
 /// One battery-powered device, as seen during a single poll.
 #[derive(Clone, Debug)]
 pub struct DeviceStatus {
@@ -141,6 +150,7 @@ pub struct DeviceStatus {
     /// link - or None when it is not read over HID (Bluetooth properties, BLE broadcasts, XInput).
     /// When that hardware is gone, the device is gone too (not "asleep").
     pub hw: Option<(u16, u16)>,
+    pub receiver: Option<HidReceiver>,
     /// Product identity for a gamepad read through Windows.Gaming.Input or XInput.
     pub xinput_product: Option<(u16, u16)>,
 }
@@ -166,6 +176,7 @@ impl Default for DeviceStatus {
             grace_sec: 0,
             vid: 0,
             hw: None,
+            receiver: None,
             xinput_product: None,
         }
     }
@@ -300,6 +311,58 @@ impl PollContext {
     pub fn find(&self, vid: u16, pid: u16, pred: impl Fn(&HidColl) -> bool) -> Vec<HidColl> {
         self.colls.iter().filter(|c| c.vid == vid && c.pid == pid && pred(c)).cloned().collect()
     }
+
+    /// Reads one status per physical receiver before claiming the product from fallback drivers.
+    pub(crate) fn poll_receivers(
+        &mut self,
+        vid: u16,
+        pid: u16,
+        legacy_key: &'static str,
+        matches: impl Fn(&HidColl) -> bool,
+        read: impl FnMut(&HidColl) -> Option<DeviceStatus>,
+    ) {
+        if self.is_claimed(vid, pid) {
+            return;
+        }
+        let colls = self.find(vid, pid, matches);
+        for status in receiver_readings(&colls, legacy_key, drivers::sdi::container_of_interface, read) {
+            self.add(status, vid, pid);
+        }
+    }
+}
+
+fn receiver_id(path: &str, container: Option<String>) -> String {
+    if let Some(container) = container.filter(|id| !id.is_empty() && id != "{00000000-0000-0000-0000-000000000000}") {
+        return format!("container:{}", container.to_ascii_lowercase());
+    }
+    // Without a container, an interface path still distinguishes receivers at their current ports.
+    let path = path.trim_start_matches(r"\\?\");
+    let instance = path.rsplit_once("#{").map_or(path, |(instance, _)| instance);
+    format!("path:{}", instance.to_ascii_lowercase())
+}
+
+fn receiver_readings(
+    colls: &[HidColl],
+    legacy_key: &'static str,
+    container_of: impl Fn(&str) -> Option<String>,
+    mut read: impl FnMut(&HidColl) -> Option<DeviceStatus>,
+) -> Vec<DeviceStatus> {
+    let mut groups: BTreeMap<String, Vec<&HidColl>> = BTreeMap::new();
+    for c in colls {
+        groups.entry(receiver_id(&c.path, container_of(&c.path))).or_default().push(c);
+    }
+    let only_receiver = groups.len() == 1;
+    groups
+        .into_iter()
+        .filter_map(|(id, mut collections)| {
+            // Preserve the AJ179 driver's preference for the 0001 collection before FF01.
+            collections.sort_by_key(|c| (c.page(), c.usage(), c.path.as_str()));
+            let mut status = collections.into_iter().find_map(&mut read)?;
+            status.key = format!("{legacy_key}:{id}");
+            status.receiver = Some(HidReceiver { id, legacy_key, only_receiver });
+            Some(status)
+        })
+        .collect()
 }
 
 /// HKCU\Software\WirelessBattery\IgnoreDevices: "VID:PID" pairs (same setting as the original).
@@ -525,6 +588,18 @@ pub fn hid_present(id: (u16, u16)) -> bool {
     cache.as_ref().is_some_and(|c| c.colls.iter().any(|c| (c.vid, c.pid) == id))
 }
 
+/// Whether the hardware for a particular status was present in the latest enumeration.
+pub fn hid_device_present(status: &DeviceStatus) -> bool {
+    let Some(hw) = status.hw else { return false };
+    let Some(receiver) = &status.receiver else { return hid_present(hw) };
+    let cache = HID_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.as_ref().is_some_and(|snapshot| {
+        snapshot.colls.iter().any(|c| {
+            (c.vid, c.pid) == hw && receiver_id(&c.path, drivers::sdi::container_of_interface(&c.path)) == receiver.id
+        })
+    })
+}
+
 /// Queries every supported device, enumerating them first. Blocking (a second or two); call from a
 /// worker thread.
 pub fn poll_all_devices() -> Vec<DeviceStatus> {
@@ -715,6 +790,44 @@ pub fn dump_hid_collections() -> String {
 mod missing_tests {
     use super::*;
     const RX: Option<(u16, u16)> = Some((0x046D, 0xC543));
+
+    #[test]
+    fn receiver_readings_follow_containers_when_enumeration_order_changes() {
+        let collection = |path: &str, usage_page| HidColl { path: path.into(), vid: 0x249A, pid: 0x5C2F, usage_page, ..Default::default() };
+        let mut colls = vec![collection("b-secondary", 0xff01), collection("a", 1), collection("b", 1)];
+        let container = |path: &str| Some(path[..1].to_string());
+        let read = |c: &HidColl| {
+            let percent = match c.path.as_str() {
+                "a" => 25,
+                "b" => 75,
+                _ => panic!("the preferred collection already replied"),
+            };
+            Some(DeviceStatus { percent, ..Default::default() })
+        };
+        let levels = |colls: &[HidColl]| {
+            receiver_readings(colls, "ajazz:5c2f", container, read)
+                .into_iter()
+                .map(|s| (s.key, s.percent, s.receiver.unwrap().only_receiver))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![("ajazz:5c2f:container:a".into(), 25, false), ("ajazz:5c2f:container:b".into(), 75, false)];
+        assert_eq!(levels(&colls), expected);
+        colls.reverse();
+        assert_eq!(levels(&colls), expected);
+        assert_eq!(levels(&colls[1..2]), vec![("ajazz:5c2f:container:a".into(), 25, true)]);
+
+        let readings = receiver_readings(&colls, "ajazz:5c2f", container, |c| (c.path == "a").then(|| read(c)).flatten());
+        assert_eq!(readings.len(), 1);
+        assert!(!readings[0].receiver.as_ref().unwrap().only_receiver);
+    }
+
+    #[test]
+    fn receiver_fallback_keeps_distinct_paths_separate() {
+        let colls = ["HID#port-a", "HID#port-b", "hid#port-a"].map(|path| HidColl { path: path.into(), ..Default::default() });
+        let readings = receiver_readings(&colls, "niceboy:fa02", |_| None, |_| Some(DeviceStatus::default()));
+        let keys: Vec<_> = readings.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, ["niceboy:fa02:path:hid#port-a", "niceboy:fa02:path:hid#port-b"]);
+    }
 
     #[test]
     fn weaker_bud_is_shown() {
