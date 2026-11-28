@@ -562,6 +562,7 @@ struct App {
     /// Fonts of the strip and the card for the current DPI scale.
     fonts: Option<Fonts>,
     history: batteryhub::history::History,
+    history_writer: batteryhub::history::HistoryWriter,
     /// Last time the history was written.
     history_saved: Option<Instant>,
     tip_for: Option<usize>,
@@ -4440,6 +4441,7 @@ impl App {
             }
         }
         self.history.prune(now);
+        self.finish_history_save();
         let live = dashboard_open();
         if live {
             // The dashboard reads the file: give it the latest reading too.
@@ -4448,8 +4450,8 @@ impl App {
         let due = self.history_saved.is_none_or(|t| t.elapsed().as_secs() >= batteryhub::history::STEP_SECS);
         if self.history.is_dirty() && (due || live) {
             let main = self.main.0 as usize;
-            let started = self.history.save_in_background(history_path(), move |ok| unsafe {
-                let _ = PostMessageW(Some(HWND(main as *mut c_void)), WM_HISTORY_SAVED, WPARAM(ok as usize), LPARAM(0));
+            let started = self.history_writer.start(&self.history, history_path(), move || unsafe {
+                let _ = PostMessageW(Some(HWND(main as *mut c_void)), WM_HISTORY_SAVED, WPARAM(0), LPARAM(0));
             });
             if started {
                 self.history_saved = Some(Instant::now());
@@ -4459,9 +4461,21 @@ impl App {
 
     /// Stores what is kept in memory and writes the history now (exit, sign-out, sleep).
     fn save_history_now(&mut self) {
-        self.history.flush();
-        if self.history.is_dirty() {
-            let _ = self.history.save_to(&history_path());
+        if let Err(e) = self.history_writer.save_now(&mut self.history, &history_path()) {
+            self.history_saved = None;
+            dbg_log(&format!("cannot save battery history: {e}"));
+        }
+    }
+
+    fn finish_history_save(&mut self) {
+        if let Some(result) = self.history_writer.finish_ready(&mut self.history) {
+            match result {
+                Ok(()) => batteryhub::dashboard::notify_history_changed(),
+                Err(e) => {
+                    self.history_saved = None;
+                    dbg_log(&format!("cannot save battery history: {e}"));
+                }
+            }
         }
     }
 
@@ -8822,13 +8836,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(1)
             }
             WM_HISTORY_SAVED => {
-                with_app(|a| {
-                    if wp.0 == 0 {
-                        a.history.mark_dirty(); // try again at the next read
-                    }
-                });
-                // An open dashboard reads the new file.
-                batteryhub::dashboard::notify_history_changed();
+                with_app(|a| a.finish_history_save());
                 LRESULT(0)
             }
             // Sign-out, restart or shutdown: write the history before the process is ended.

@@ -60,6 +60,7 @@ struct Series {
 pub struct History {
     devices: HashMap<String, Series>,
     dirty: bool,
+    generation: u64,
 }
 
 pub fn now_secs() -> u64 {
@@ -83,7 +84,7 @@ impl History {
         let s = self.devices.entry(key.to_string()).or_default();
         let Some(&last) = s.pts.last() else {
             s.pts.push(Point { flags: flags | START, ..obs });
-            self.dirty = true;
+            self.mark_dirty();
             return true;
         };
         let seen = s.pending.map(|p| p.t).unwrap_or(last.t);
@@ -93,14 +94,14 @@ impl History {
                 s.pts.push(p);
             }
             s.pts.push(Point { flags: flags | START, ..obs });
-            self.dirty = true;
+            self.mark_dirty();
             return true;
         }
         let state = |p: &Point| p.flags & (CHARGING | FULL);
         if last.level != obs.level || state(&last) != state(&obs) || now - last.t >= STEP_SECS {
             s.pending = None;
             s.pts.push(obs);
-            self.dirty = true;
+            self.mark_dirty();
             true
         } else {
             s.pending = Some(obs);
@@ -110,11 +111,15 @@ impl History {
 
     /// Stores the readings kept in memory (before saving or exiting).
     pub fn flush(&mut self) {
+        let mut changed = false;
         for s in self.devices.values_mut() {
             if let Some(p) = s.pending.take() {
                 s.pts.push(p);
-                self.dirty = true;
+                changed = true;
             }
+        }
+        if changed {
+            self.mark_dirty();
         }
     }
 
@@ -138,7 +143,9 @@ impl History {
         let before = self.devices.len();
         self.devices.retain(|_, s| !s.pts.is_empty() || s.pending.is_some());
         changed |= before != self.devices.len();
-        self.dirty |= changed;
+        if changed {
+            self.mark_dirty();
+        }
         changed
     }
 
@@ -188,7 +195,7 @@ impl History {
             }
         }
         if moved {
-            self.dirty = true;
+            self.mark_dirty();
         }
         moved
     }
@@ -206,7 +213,9 @@ impl History {
         let before = self.devices.len();
         self.devices.retain(|k, _| k != key && !k.starts_with(&part));
         let changed = before != self.devices.len();
-        self.dirty |= changed;
+        if changed {
+            self.mark_dirty();
+        }
         changed
     }
 
@@ -311,7 +320,7 @@ impl History {
         match crate::util::reg_get_binary(settings_key, OLD_VALUE) {
             Some(b) => {
                 let mut h = Self::decode_v1(&b);
-                h.dirty = true;
+                h.mark_dirty();
                 if h.save_to(&path).is_ok() {
                     crate::util::reg_delete_value(settings_key, OLD_VALUE);
                 }
@@ -328,27 +337,76 @@ impl History {
         Ok(())
     }
 
-    /// Hands the encoded history to a short-lived thread that writes it, so the UI thread never
-    /// waits for the disk. Returns false while an earlier write is still running (try later).
-    pub fn save_in_background(&mut self, path: PathBuf, done: impl FnOnce(bool) + Send + 'static) -> bool {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static BUSY: AtomicBool = AtomicBool::new(false);
-        if BUSY.swap(true, Ordering::AcqRel) {
+    /// Marks the history as changed so a save of an earlier snapshot cannot clear it.
+    pub fn mark_dirty(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.dirty = true;
+    }
+}
+
+/// Serializes background and immediate saves for one history file.
+#[derive(Default)]
+pub struct HistoryWriter {
+    pending: Option<PendingSave>,
+}
+
+struct PendingSave {
+    generation: u64,
+    ready: std::sync::mpsc::Receiver<()>,
+    thread: std::thread::JoinHandle<std::io::Result<()>>,
+}
+
+impl HistoryWriter {
+    pub fn start(&mut self, history: &History, path: PathBuf, notify: impl FnOnce() + Send + 'static) -> bool {
+        self.start_write(history, move |data| write_atomic(&path, &data), notify)
+    }
+
+    fn start_write(
+        &mut self,
+        history: &History,
+        write: impl FnOnce(Vec<u8>) -> std::io::Result<()> + Send + 'static,
+        notify: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        if self.pending.is_some() || !history.is_dirty() {
             return false;
         }
-        let data = self.encode();
-        self.dirty = false;
-        std::thread::spawn(move || {
-            let ok = write_atomic(&path, &data).is_ok();
-            BUSY.store(false, Ordering::Release);
-            done(ok);
+        let data = history.encode();
+        let (sender, ready) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let result = write(data);
+            let _ = sender.send(());
+            notify();
+            result
         });
+        self.pending = Some(PendingSave { generation: history.generation, ready, thread });
         true
     }
 
-    /// Marks the history as changed again (a background write failed).
-    pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+    /// A signal is only a wake-up. Ignore it until the worker has supplied a completion.
+    pub fn finish_ready(&mut self, history: &mut History) -> Option<std::io::Result<()>> {
+        if let Err(std::sync::mpsc::TryRecvError::Empty) = self.pending.as_ref()?.ready.try_recv() {
+            return None;
+        }
+        self.finish(history)
+    }
+
+    fn finish(&mut self, history: &mut History) -> Option<std::io::Result<()>> {
+        let pending = self.pending.take()?;
+        let result = pending.thread.join().unwrap_or_else(|_| Err(std::io::Error::other("history writer panicked")));
+        if result.is_ok() && history.generation == pending.generation {
+            history.dirty = false;
+        }
+        Some(result)
+    }
+
+    /// Waits for the older snapshot, then writes the latest generation if it is still dirty.
+    pub fn save_now(&mut self, history: &mut History, path: &Path) -> std::io::Result<()> {
+        history.flush();
+        let _ = self.finish(history);
+        if history.is_dirty() {
+            history.save_to(path)?;
+        }
+        Ok(())
     }
 }
 
@@ -496,9 +554,8 @@ mod tests {
         h.record("logi:unit:ABC", 1_700_000_000, 85, false, false, GAP);
         h.record("logi:unit:ABC", 1_700_000_600, 84, true, false, GAP);
         h.record("steelseries:2269", 1_700_000_100, 99, true, true, GAP);
-        h.dirty = false;
         let b = h.encode();
-        assert_eq!(History::decode(&b), h);
+        assert_eq!(History::decode(&b).devices, h.devices);
         let cut = History::decode(&b[..b.len() - 3]);
         assert!(cut.points("logi:unit:ABC").len() == 2 && cut.points("steelseries:2269").is_empty());
         assert_eq!(History::decode(&[]), History::default());
@@ -546,6 +603,57 @@ mod tests {
         // No temporary file left behind.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn immediate_save_waits_for_the_old_snapshot_before_reset_and_exit() {
+        let dir = std::env::temp_dir().join(format!("bh-hist-order-{}", std::process::id()));
+        let path = dir.join("History.bin");
+        let mut history = History::default();
+        history.record("reset", 100, 80, false, false, GAP);
+        history.record("kept", 100, 60, false, false, GAP);
+        let mut writer = HistoryWriter::default();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let old_path = path.clone();
+        assert!(writer.start_write(
+            &history,
+            move |data| {
+                blocked.recv().unwrap();
+                write_atomic(&old_path, &data)
+            },
+            || {},
+        ));
+        assert!(history.is_dirty());
+        assert!(writer.finish_ready(&mut history).is_none());
+        assert!(history.remove("reset"));
+        assert!(!history.record("kept", 150, 60, false, false, GAP)); // pending at exit
+        assert!(!writer.start(&history, path.clone(), || {}));
+        let unblock = std::thread::spawn(move || release.send(()).unwrap());
+        writer.save_now(&mut history, &path).unwrap();
+        unblock.join().unwrap();
+        assert!(!history.is_dirty());
+        let reloaded = History::decode(&std::fs::read(&path).unwrap());
+        assert!(reloaded.points("reset").is_empty());
+        assert_eq!(reloaded.latest("kept").unwrap().t, 150);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_background_result_clears_only_the_saved_generation() {
+        let mut history = History::default();
+        let mut writer = HistoryWriter::default();
+        history.record("mouse", 100, 80, false, false, GAP);
+        assert!(writer.start_write(&history, |_| Ok(()), || {}));
+        history.record("mouse", 200, 79, false, false, GAP);
+        writer.finish(&mut history).unwrap().unwrap();
+        assert!(history.is_dirty());
+
+        assert!(writer.start_write(&history, |_| Err(std::io::Error::other("disk error")), || {}));
+        assert!(writer.finish(&mut history).unwrap().is_err());
+        assert!(history.is_dirty());
+        assert!(writer.start_write(&history, |_| Ok(()), || {}));
+        writer.finish(&mut history).unwrap().unwrap();
+        assert!(!history.is_dirty());
     }
 
     #[test]

@@ -155,7 +155,7 @@ pub fn delete_question(name: &str) -> String {
 /// Forgets a device: through the taskbar program (it owns the history and the device list), or in
 /// the history file and the settings when it does not run.
 fn delete_device(from: HWND, key: &str) {
-    if send_to_taskbar(from, COPY_DELETE, key.as_bytes()) {
+    if send_to_taskbar(from, COPY_DELETE, key.as_bytes()) || taskbar_window().is_some() {
         return;
     }
     let path = history::History::path(EDITION);
@@ -199,7 +199,7 @@ fn send_to_taskbar(from: HWND, kind: usize, data: &[u8]) -> bool {
 /// Deletes a device's measurements: through the taskbar program (it owns the history), or in the
 /// file itself when it does not run.
 fn reset_measurements(from: HWND, key: &str) {
-    if send_to_taskbar(from, COPY_RESET, key.as_bytes()) {
+    if send_to_taskbar(from, COPY_RESET, key.as_bytes()) || taskbar_window().is_some() {
         return;
     }
     let path = history::History::path(EDITION);
