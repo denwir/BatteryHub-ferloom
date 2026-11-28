@@ -333,12 +333,20 @@ struct HidCache {
 /// driver may probe it blindly; the G435 driver owns it and reads it by itself, but only while
 /// its audio is silent (`colls_of`). The newer dongle (046D:0ADF) is handled by that driver
 /// through the normal chain.
-const NEVER_TOUCH: [(u16, u16); 1] = [(0x046D, 0x0ACB)];
+const NEVER_TOUCH: [(u16, u16); 1] = [drivers::logitech_g435::ACB_PRODUCT];
 
-/// Hidden from the shared chain, but its owning driver reads it directly, so a quick poll must
-/// still reach it. Otherwise the device vanishes from every quick read and is marked asleep.
-fn driver_reads_directly(ids: &[(u16, u16)]) -> bool {
-    ids.iter().any(|id| NEVER_TOUCH.contains(id))
+fn quick_poll_context(
+    ids: &[(u16, u16)],
+    colls: Vec<HidColl>,
+    poll_acb: impl FnOnce(&mut PollContext),
+) -> PollContext {
+    let colls = colls.into_iter().filter(|c| ids.contains(&(c.vid, c.pid)) && !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
+    let mut ctx = PollContext { colls, ..Default::default() };
+    // The owner reads the protected dongle directly, even if the shared list is empty.
+    if ids.contains(&drivers::logitech_g435::ACB_PRODUCT) {
+        poll_acb(&mut ctx);
+    }
+    ctx
 }
 
 fn hid_collections(rescan: bool) -> Vec<HidColl> {
@@ -378,21 +386,17 @@ pub fn is_ignored(vid: u16, pid: u16) -> bool {
 /// behind a plugged-in receiver was switched on or woke up, which Windows does not report.
 /// Bluetooth, BLE and XInput are not touched.
 pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
-    let colls: Vec<HidColl> = hid_collections(false).into_iter().filter(|c| ids.contains(&(c.vid, c.pid)) && !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
-    // A NEVER_TOUCH product is reached by its owning driver through `colls_of`, not through this
-    // context. Without it there would be no quick reading at all: the taskbar would mark the device
-    // asleep every few seconds even while it is on (the old G435 dongle).
-    if colls.is_empty() && !driver_reads_directly(ids) {
-        return Vec::new();
+    let mut ctx = quick_poll_context(ids, hid_collections(false), drivers::logitech_g435::poll_acb);
+    if ctx.colls.is_empty() {
+        return ctx.out;
     }
-    let mut ctx = PollContext { colls, ..Default::default() };
     drivers::razer_blackshark_ps::poll_quick(&mut ctx); // cached; gate the audio before any mode switch
     drivers::sony_pulse3d::poll_quick(&mut ctx); // push-only; drains queued status reports
     drivers::steam::poll_quick(&mut ctx); // short listen only; the full read waits for 0x43
     drivers::steelseries::poll(&mut ctx);
     drivers::logitech_g321::poll(&mut ctx);
     drivers::logitech_prox2::poll(&mut ctx);
-    drivers::logitech_g435::poll(&mut ctx);
+    drivers::logitech_g435::poll_adf(&mut ctx);
     drivers::logitech_g735::poll(&mut ctx);
     drivers::logitech_g533::poll(&mut ctx);
     drivers::astro::poll(&mut ctx);
@@ -725,10 +729,22 @@ mod missing_tests {
     }
 
     #[test]
-    fn a_driver_owned_dongle_still_needs_quick_reads() {
-        assert!(driver_reads_directly(&[(0x046D, 0x0ACB)]));
-        assert!(!driver_reads_directly(&[(0x046D, 0x0ADF)]));
-        assert!(!driver_reads_directly(&[]));
+    fn protected_quick_poll_runs_only_through_its_owner_when_requested() {
+        let acb = drivers::logitech_g435::ACB_PRODUCT;
+        let other = (0x046D, 0x0ADF);
+        let collections = [acb, other].map(|(vid, pid)| HidColl { vid, pid, ..Default::default() }).to_vec();
+        for ids in [vec![acb], vec![other, acb]] {
+            let ctx = quick_poll_context(&ids, collections.clone(), |ctx| {
+                assert!(ctx.find(acb.0, acb.1, |_| true).is_empty());
+                ctx.add(DeviceStatus { hw: Some(acb), percent: 70, ..Default::default() }, acb.0, acb.1);
+            });
+            assert_eq!(ctx.colls.len(), ids.len() - 1);
+            assert_eq!(ctx.out.len(), 1);
+            assert_eq!(ctx.out[0].percent, 70);
+        }
+        let ctx = quick_poll_context(&[other], collections, |_| panic!("protected product was not requested"));
+        assert_eq!(ctx.colls.len(), 1);
+        assert!(ctx.out.is_empty());
     }
 
     #[test]

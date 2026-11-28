@@ -36,6 +36,7 @@ use crate::util::Deadline;
 const VID: u16 = 0x046D;
 const PID_ADF: u16 = 0x0ADF;
 const PID_ACB: u16 = 0x0ACB;
+pub(crate) const ACB_PRODUCT: (u16, u16) = (VID, PID_ACB);
 const CAT_OTA: u8 = 0x06;
 const CAT_WIRELESS: u8 = 0x0E;
 const GET_MODE: u8 = 0xE0;
@@ -205,7 +206,7 @@ struct Last {
 
 static LAST: Mutex<Option<Last>> = Mutex::new(None);
 
-fn poll_adf(ctx: &mut PollContext) {
+pub(crate) fn poll_adf(ctx: &mut PollContext) {
     if ctx.is_claimed(VID, PID_ADF) {
         return;
     }
@@ -434,7 +435,7 @@ struct LastAcb {
 
 static LAST_ACB: Mutex<Option<LastAcb>> = Mutex::new(None);
 
-fn poll_acb(ctx: &mut PollContext) {
+pub(crate) fn poll_acb(ctx: &mut PollContext) {
     if ctx.is_claimed(VID, PID_ACB) || crate::device::is_ignored(VID, PID_ACB) {
         return;
     }
