@@ -30,7 +30,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
-use crate::hid::{HidColl, HidDev};
+use crate::hid::{HidColl, HidDev, WriteStatus};
 use crate::util::Deadline;
 
 const VID: u16 = 0x046D;
@@ -266,24 +266,30 @@ fn bridge_report(len: usize, body: &[u8]) -> Option<Vec<u8>> {
     Some(report)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BridgeResult {
+    NotSent,
+    Unconfirmed,
+    Confirmed,
+}
+
 /// One bridge message on report 6, then the 06 5A / 06 FE acknowledgement from the input pipe.
-fn bridge_msg(d: &HidDev, body: &[u8]) -> bool {
-    let Some(out) = bridge_report(d.coll().out_len() as usize, body) else { return false };
+fn bridge_msg(d: &HidDev, body: &[u8]) -> BridgeResult {
+    let Some(out) = bridge_report(d.coll().out_len() as usize, body) else { return BridgeResult::NotSent };
     d.flush();
-    if !d.write(&out) {
-        return false;
+    match d.write_status(&out, 500) {
+        WriteStatus::NotSent => return BridgeResult::NotSent,
+        WriteStatus::Unconfirmed => return BridgeResult::Unconfirmed,
+        WriteStatus::Complete => {}
     }
     let end = Deadline::in_ms(900);
     while !end.passed() {
-        if let Some(r) = d.read(end.left_ms())
-            && r.len() >= 2
-            && r[0] == 0x06
-            && (r[1] == 0x5A || r[1] == 0xFE)
-        {
-            return true;
+        let Some(r) = d.read(end.left_ms()) else { break };
+        if r.len() >= 2 && r[0] == 0x06 && (r[1] == 0x5A || r[1] == 0xFE) {
+            return BridgeResult::Confirmed;
         }
     }
-    false
+    BridgeResult::Unconfirmed
 }
 
 /// A "PA" command to the headset's radio chip, wrapped for the bridge.
@@ -291,7 +297,7 @@ fn bridge_pa(d: &HidDev, cmd: &[u8]) -> bool {
     let len = cmd.len() as u16;
     let mut body = vec![0x04, 0x03, len as u8, (len >> 8) as u8];
     body.extend_from_slice(cmd);
-    bridge_msg(d, &body)
+    bridge_msg(d, &body) == BridgeResult::Confirmed
 }
 
 /// The bridge parks replies in feature report 6; FF in byte 1 means "nothing yet".
@@ -394,23 +400,36 @@ fn acb_session(d: &HidDev) -> Option<Option<i32>> {
 /// the user their audio until replug.
 fn acb_read(c: &HidColl) -> Option<Option<i32>> {
     let d = HidDev::open(c)?;
-    if !bridge_msg(&d, &ENTER) {
-        dbg("enter: no ack");
-        return None;
-    }
-    let res = acb_session(&d);
-    if !bridge_msg(&d, &LEAVE) {
-        dbg("leave: no ack, retrying");
-        for _ in 0..2 {
-            crate::util::sleep_ms(150);
-            if let Some(d2) = HidDev::open(c)
-                && bridge_msg(&d2, &LEAVE)
-            {
-                break;
+    finish_bridge_session(
+        bridge_msg(&d, &ENTER),
+        || acb_session(&d),
+        |attempt| {
+            if attempt == 0 {
+                return bridge_msg(&d, &LEAVE) == BridgeResult::Confirmed;
             }
+            crate::util::sleep_ms(150);
+            HidDev::open(c).is_some_and(|d| bridge_msg(&d, &LEAVE) == BridgeResult::Confirmed)
+        },
+    )
+}
+
+fn finish_bridge_session(
+    entered: BridgeResult,
+    read: impl FnOnce() -> Option<Option<i32>>,
+    mut leave: impl FnMut(usize) -> bool,
+) -> Option<Option<i32>> {
+    let result = match entered {
+        BridgeResult::NotSent => return None,
+        BridgeResult::Unconfirmed => {
+            dbg("enter: no ack, restoring audio");
+            None
         }
+        BridgeResult::Confirmed => read(),
+    };
+    if !(0..3).any(&mut leave) {
+        dbg("leave: no ack after recovery attempts");
     }
-    res
+    result
 }
 
 // ---- the audio gate: never cut a stream that is actually flowing ---------------------------
@@ -502,6 +521,33 @@ fn poll_acb(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconfirmed_entry_always_tries_to_restore_audio_with_bounded_retries() {
+        let mut attempts = Vec::new();
+        let result = finish_bridge_session(
+            BridgeResult::Unconfirmed,
+            || panic!("cannot read without a confirmed entry"),
+            |attempt| {
+                attempts.push(attempt);
+                false
+            },
+        );
+        assert_eq!(result, None);
+        assert_eq!(attempts, [0, 1, 2]);
+    }
+
+    #[test]
+    fn cleanup_runs_after_a_confirmed_entry_but_not_if_entry_was_never_sent() {
+        assert_eq!(finish_bridge_session(BridgeResult::NotSent, || panic!("not entered"), |_| panic!("not entered")), None);
+        let mut attempts = Vec::new();
+        let result = finish_bridge_session(BridgeResult::Confirmed, || Some(Some(3900)), |attempt| {
+            attempts.push(attempt);
+            attempt == 1
+        });
+        assert_eq!(result, Some(Some(3900)));
+        assert_eq!(attempts, [0, 1]);
+    }
 
     #[test]
     fn bridge_report_checks_output_capacity() {

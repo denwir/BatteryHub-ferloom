@@ -25,6 +25,13 @@ use windows::core::{HSTRING, PCWSTR};
 
 use crate::device::DeviceKind;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteStatus {
+    NotSent,
+    Unconfirmed,
+    Complete,
+}
+
 /// One HID top-level collection.
 #[derive(Clone, Debug, Default)]
 pub struct HidColl {
@@ -232,22 +239,27 @@ impl HidDev {
     }
 
     pub fn write_timeout(&self, data: &[u8], timeout_ms: u32) -> bool {
+        self.write_status(data, timeout_ms) == WriteStatus::Complete
+    }
+
+    /// An overlapped write can reach the device even if its completion is lost or cancelled.
+    pub(crate) fn write_status(&self, data: &[u8], timeout_ms: u32) -> WriteStatus {
         let len = self.c.out_len() as usize;
         if !self.overlapped || len == 0 || data.is_empty() {
-            return false;
+            return WriteStatus::NotSent;
         }
         let mut buf = vec![0u8; len];
         let n = data.len().min(len);
         buf[..n].copy_from_slice(&data[..n]);
-        let Some(ev) = Event::new() else { return false };
+        let Some(ev) = Event::new() else { return WriteStatus::NotSent };
         let mut ov = OVERLAPPED { hEvent: ev.0, ..Default::default() };
         unsafe {
             let r = WriteFile(self.h, Some(&buf), None, Some(&mut ov));
             if r.is_err() && GetLastError() != ERROR_IO_PENDING {
-                return false;
+                return WriteStatus::NotSent;
             }
         }
-        self.wait_io(&mut ov, &ev, timeout_ms).is_some()
+        if self.wait_io(&mut ov, &ev, timeout_ms).is_some() { WriteStatus::Complete } else { WriteStatus::Unconfirmed }
     }
 
     fn strip(tmp: &[u8], got: u32) -> Option<Vec<u8>> {
