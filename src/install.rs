@@ -338,15 +338,21 @@ pub fn fmt_bytes(n: u64) -> String {
 
 /// Full path of a process's program file, if it can be read.
 pub fn process_image(pid: u32) -> Option<PathBuf> {
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let path = process_image_from_handle(h);
         let _ = windows::Win32::Foundation::CloseHandle(h);
-        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        path
     }
+}
+
+fn process_image_from_handle(h: windows::Win32::Foundation::HANDLE) -> Option<PathBuf> {
+    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()? };
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
 }
 
 /// Same file (case-insensitive, after resolving `..`, links and short names where possible).
@@ -380,15 +386,30 @@ pub fn processes_running(exe: &std::path::Path) -> Vec<u32> {
     out
 }
 
-fn terminate(pid: u32) -> bool {
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject};
+fn terminate(pid: u32, exe: &std::path::Path) -> bool {
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) else { return false };
-        let ok = TerminateProcess(h, 1).is_ok();
-        let _ = WaitForSingleObject(h, 3000);
+        let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        let Ok(h) = OpenProcess(rights, false, pid) else { return false };
+        let ok = act_on_matching_process(h, exe, process_image_from_handle, |h| {
+            let ok = TerminateProcess(h, 1).is_ok();
+            let _ = WaitForSingleObject(h, 3000);
+            ok
+        });
         let _ = windows::Win32::Foundation::CloseHandle(h);
         ok
     }
+}
+
+fn act_on_matching_process<H: Copy>(
+    handle: H,
+    exe: &std::path::Path,
+    image: impl FnOnce(H) -> Option<PathBuf>,
+    action: impl FnOnce(H) -> bool,
+) -> bool {
+    image(handle).is_some_and(|path| same_path(&path, exe)) && action(handle)
 }
 
 /// Window classes of BatteryHub's windows (the program and the windows it opens in their own
@@ -444,7 +465,7 @@ pub fn stop_running(ed: &Edition, exe: &std::path::Path, log: &Log) -> bool {
     }
     for pid in processes_running(exe) {
         log.warn(format!("Process {pid} ({}) did not exit in time, ending it...", exe.display()));
-        if terminate(pid) {
+        if terminate(pid, exe) {
             log.ok(format!("Process {pid} ended."));
         } else {
             log.error(format!("Could not end process {pid}."));
@@ -618,6 +639,20 @@ mod safety_tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"old program");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the temporary file was removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_action_uses_the_same_handle_as_image_validation() {
+        let path = std::path::Path::new(r"C:\BatteryHub\taskbar.exe");
+        let current = std::cell::Cell::new(1);
+        let handle = current.get();
+        assert!(act_on_matching_process(handle, path, |same_handle| {
+            assert_eq!(same_handle, 1);
+            current.set(2); // the numerical PID now resolves to a different process
+            Some(path.to_path_buf())
+        }, |same_handle| same_handle == 1 && current.get() == 2));
+        assert!(!act_on_matching_process(current.get(), path, |_| Some(PathBuf::from(r"C:\Other\taskbar.exe")), |_| panic!("wrong program")));
+        assert!(!act_on_matching_process(current.get(), path, |_| None, |_| panic!("image is unconfirmed")));
     }
 
     #[test]
