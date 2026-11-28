@@ -66,12 +66,32 @@ fn latest_release() -> Result<Release, String> {
 
 /// Every release that has a setup, newest first (for installing a chosen, also older, version).
 pub fn list_releases() -> Result<Vec<Release>, String> {
-    let body = http_get(&format!("https://api.github.com/repos/{REPO}/releases?per_page=50"))?;
-    let text = String::from_utf8_lossy(&body);
-    let mut out: Vec<Release> = split_objects(&text).iter().filter_map(|o| parse_release(o)).collect();
-    out.sort_by(|a, b| crate::install::version_cmp(&b.version, &a.version));
-    out.dedup_by(|a, b| a.version == b.version);
-    Ok(out)
+    list_releases_with(http_get)
+}
+
+fn list_releases_with(mut fetch: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Vec<Release>, String> {
+    const PAGE_SIZE: usize = 50;
+    const MAX_PAGES: usize = 100;
+    let mut out = Vec::new();
+    let mut versions = std::collections::HashSet::new();
+    for page in 1..=MAX_PAGES {
+        let body = fetch(&format!("https://api.github.com/repos/{REPO}/releases?per_page={PAGE_SIZE}&page={page}"))?;
+        let text = std::str::from_utf8(&body).map_err(|_| "unexpected release list from GitHub")?.trim();
+        if !text.starts_with('[') || !text.ends_with(']') {
+            return Err("unexpected release list from GitHub".into());
+        }
+        let objects = split_objects(text);
+        for release in objects.iter().filter_map(|o| parse_release(o)) {
+            if versions.insert(release.version.clone()) {
+                out.push(release);
+            }
+        }
+        if objects.len() < PAGE_SIZE {
+            out.sort_by(|a, b| crate::install::version_cmp(&b.version, &a.version));
+            return Ok(out);
+        }
+    }
+    Err("the GitHub release list exceeded the page limit".into())
 }
 
 /// The top-level objects of a JSON array (`[{...}, {...}]`), as text. Strings are skipped, so
@@ -482,6 +502,24 @@ mod tests {
         assert_eq!(objs.len(), 2);
         let rels: Vec<Release> = objs.iter().filter_map(|o| parse_release(o)).collect();
         assert_eq!(rels.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), vec!["1.5", "1.4"]);
+    }
+
+    #[test]
+    fn release_listing_reads_the_next_page_and_deduplicates_versions() {
+        let release = |v| format!(r#"{{"tag_name":"v1.{v}","browser_download_url":"https://github.com/{REPO}/releases/download/v1.{v}/{SETUP_PREFIX}v1.{v}.exe"}}"#);
+        let first = (2..=51).rev().map(release).collect::<Vec<_>>().join(",");
+        let mut requests = 0;
+        let list = list_releases_with(|url| {
+            requests += 1;
+            assert_eq!(url, format!("https://api.github.com/repos/{REPO}/releases?per_page=50&page={requests}"));
+            match requests {
+                1 => Ok(format!("[{first}]").into_bytes()),
+                2 => Ok(format!("[{},{}]", release(2), release(1)).into_bytes()),
+                _ => panic!("the short second page was the last"),
+            }
+        }).unwrap();
+        assert_eq!(requests, 2);
+        assert_eq!(list.into_iter().map(|r| r.version).collect::<Vec<_>>(), (1..=51).rev().map(|v| format!("1.{v}")).collect::<Vec<_>>());
     }
 
     #[test]
