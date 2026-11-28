@@ -14,7 +14,7 @@
 //!
 //! Uses WinHTTP (part of Windows, loaded only when the user checks) and BCrypt.
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::*;
@@ -180,22 +180,42 @@ pub fn expected_hash(sums: &str, name: &str) -> Option<String> {
 
 /// A verified setup on disk, kept open (other processes may read it, nobody may change or
 /// delete it) until `start` ran it.
+///
+/// ```compile_fail,E0616
+/// use batteryhub::update::Verified;
+/// fn redirect_setup(setup: &mut Verified) {
+///     setup.path = "other.exe".into();
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Verified {
-    pub path: PathBuf,
+    path: PathBuf,
     _lock: std::fs::File,
 }
 
 impl Verified {
+    /// The path of the verified and locked file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Starts the setup with `args`; the file lock is released once the process runs.
     pub fn start(self, args: &[&str], no_window: bool) -> std::io::Result<()> {
         use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new(&self.path);
-        cmd.args(args);
-        if no_window {
-            cmd.creation_flags(0x0800_0000);
-        }
-        cmd.spawn().map(|_| ())
+        self.start_with(|path| {
+            let mut cmd = std::process::Command::new(path);
+            cmd.args(args);
+            if no_window {
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd.spawn().map(|_| ())
+        })
+    }
+
+    fn start_with(self, launch: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+        let result = launch(&self.path);
+        drop(self); // Keep the verified file locked until the launch attempt has returned.
+        result
     }
 }
 
@@ -482,6 +502,23 @@ mod tests {
         assert_eq!(objs.len(), 2);
         let rels: Vec<Release> = objs.iter().filter_map(|o| parse_release(o)).collect();
         assert_eq!(rels.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), vec!["1.5", "1.4"]);
+    }
+
+    #[test]
+    fn launch_uses_the_verified_path_while_the_file_is_still_locked() {
+        let dir = std::env::temp_dir().join(format!("bh-verified-setup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("setup.exe");
+        std::fs::write(&path, b"test setup").unwrap();
+        let setup = Verified { path: path.clone(), _lock: open_locked(&path).unwrap() };
+        assert_eq!(setup.path(), path.as_path());
+        setup.start_with(|selected| {
+            assert_eq!(selected, path.as_path());
+            assert_eq!(std::fs::read(selected).unwrap(), b"test setup");
+            assert!(std::fs::OpenOptions::new().write(true).open(selected).is_err());
+            Ok(())
+        }).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

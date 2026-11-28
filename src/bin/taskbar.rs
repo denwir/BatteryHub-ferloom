@@ -6567,7 +6567,7 @@ fn on_update_downloaded(main: HWND, result: Result<batteryhub::update::Verified,
     match result {
         // The setup closes this program (and starts the new version) itself.
         Ok(setup) => {
-            let path = setup.path.clone();
+            let path = setup.path().to_path_buf();
             if let Err(e) = setup.start(&["/update"], false) {
                 message(
                     main,

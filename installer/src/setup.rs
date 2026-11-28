@@ -372,7 +372,7 @@ pub fn install_release(log: &Log, r: &batteryhub::update::Release, c: &Choices, 
     log.step(format!("Installing v{} from GitHub", r.version));
     progress(0.05, &format!("Downloading v{}", r.version));
     let setup = batteryhub::update::download(r)?;
-    log.ok(format!("Downloaded and verified {}", setup.path.display()));
+    log.ok(format!("Downloaded and verified {}", setup.path().display()));
     progress(0.45, &format!("Running the setup of v{}", r.version));
     let yes = |b: bool| if b { "yes" } else { "no" };
     let mut args =
@@ -380,8 +380,8 @@ pub fn install_release(log: &Log, r: &batteryhub::update::Release, c: &Choices, 
     if !c.launch {
         args.push("/nolaunch".into());
     }
-    log.info(format!("{} {}", setup.path.display(), args.join(" ")));
-    let path = setup.path.clone();
+    log.info(format!("{} {}", setup.path().display(), args.join(" ")));
+    let path = setup.path().to_path_buf();
     let mut child = {
         use std::os::windows::process::CommandExt;
         // The file stays locked against changes until the process has started.
