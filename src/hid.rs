@@ -13,7 +13,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HIDD_ATTRIBUTES, HIDP_CAPS, HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetHidGuid, HidD_GetInputReport,
-    HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidD_SetOutputReport, HidP_GetCaps, PHIDP_PREPARSED_DATA,
+    HIDP_STATUS_SUCCESS, HidD_GetPreparsedData, HidD_GetProductString, HidD_SetFeature, HidD_SetOutputReport, HidP_GetCaps, HidP_InitializeReportForID,
+    HidP_Input, HidP_Output, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
@@ -193,6 +194,21 @@ impl HidDev {
     /// Read/write, overlapped.
     pub fn open(c: &HidColl) -> Option<Self> {
         open_raw(&c.path, GENERIC_READ.0 | GENERIC_WRITE.0, true).map(|h| Self { h, overlapped: true, c: c.clone() })
+    }
+
+    /// Checks the collection's descriptor for a report ID in both directions without sending any report.
+    pub fn supports_io_report(&self, id: u8) -> bool {
+        unsafe {
+            let mut data = PHIDP_PREPARSED_DATA::default();
+            if !HidD_GetPreparsedData(self.h, &mut data) {
+                return false;
+            }
+            let supported = [(HidP_Input, self.c.in_len()), (HidP_Output, self.c.out_len())]
+                .into_iter()
+                .all(|(kind, len)| HidP_InitializeReportForID(kind, id, data, &mut vec![0; usize::from(len)]) == HIDP_STATUS_SUCCESS);
+            let _ = HidD_FreePreparsedData(data);
+            supported
+        }
     }
     /// Read only, overlapped: for push-only collections another app may hold.
     pub fn open_read_only(c: &HidColl) -> Option<Self> {
