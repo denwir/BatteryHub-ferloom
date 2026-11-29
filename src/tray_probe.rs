@@ -170,11 +170,25 @@ const LEFT_REFRESH: Duration = Duration::from_secs(2);
 
 struct LeftEntry {
     bar: (i32, i32, i32, i32),
-    /// The taskbar's items (left, right), screen x.
-    items: Vec<(i32, i32)>,
+    items: TaskbarItems,
     at: Instant,
     /// LEFT_GEN when it was checked.
     generation: u32,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct TaskbarItems {
+    /// The taskbar's items (left, right), screen x.
+    buttons: Vec<(i32, i32)>,
+    /// The Windows Widgets button (weather), which can sit next to the notification area.
+    widgets: Vec<(i32, i32)>,
+}
+
+impl TaskbarItems {
+    fn icons_end(mut self, bar_left: i32, limit: i32, exclude: &[(i32, i32)]) -> i32 {
+        self.widgets.extend_from_slice(exclude);
+        last_item_end(&self.buttons, bar_left, limit, &self.widgets)
+    }
 }
 
 static LEFT: Mutex<Option<HashMap<isize, LeftEntry>>> = Mutex::new(None);
@@ -193,21 +207,27 @@ pub fn left_refresh_soon() {
 /// buttons are centred; the taskbar's own left edge when nothing starts there. None until the
 /// first answer (then `notify` gets `msg`). Horizontal taskbars only.
 pub fn left_content_end(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32) -> Option<i32> {
-    items(bar, bar_rect, notify, msg, LEFT_REFRESH).map(|v| left_chain_end(&v, bar_rect.left, bar_rect.bottom - bar_rect.top))
+    items(bar, bar_rect, notify, msg, LEFT_REFRESH).map(|v| left_chain_end(&v.buttons, bar_rect.left, bar_rect.bottom - bar_rect.top))
 }
 
 /// Screen x right after the last of the taskbar's items before `limit` (the notification area):
-/// the end of the task buttons wherever they are (left or centred). Items overlapping `exclude`
-/// (other programs' widgets, screen x) don't count. None until the first answer.
+/// the end of the task buttons wherever they are (left or centred). The Windows Widgets button
+/// and items overlapping `exclude` (other programs' widgets, screen x) are skipped.
+/// None until the first answer.
 pub fn icons_end(bar: HWND, bar_rect: RECT, limit: i32, exclude: &[(i32, i32)], notify: HWND, msg: u32) -> Option<i32> {
-    items(bar, bar_rect, notify, msg, LEFT_REFRESH).map(|v| last_item_end(&v, bar_rect.left, limit, exclude))
+    items(bar, bar_rect, notify, msg, LEFT_REFRESH).map(|v| v.icons_end(bar_rect.left, limit, exclude))
 }
 
 /// Screen x where the taskbar's icons start: the first item after the items at the taskbar's left
 /// end (with centred icons, the first centred one), before `limit`; items over `exclude` don't
 /// count. None until the first answer.
 pub fn icons_start(bar: HWND, bar_rect: RECT, limit: i32, exclude: &[(i32, i32)], notify: HWND, msg: u32) -> Option<i32> {
-    items(bar, bar_rect, notify, msg, LEFT_REFRESH).map(|v| first_item_start(&v, bar_rect.left, bar_rect.bottom - bar_rect.top, limit, exclude))
+    items(bar, bar_rect, notify, msg, LEFT_REFRESH).map(|v| first_item_start(&v.buttons, bar_rect.left, bar_rect.bottom - bar_rect.top, limit, exclude))
+}
+
+/// Screen x spans of the Windows Widgets button. None until the taskbar has been probed.
+pub fn widgets_spans(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -> Option<Vec<(i32, i32)>> {
+    items(bar, bar_rect, notify, msg, max_age).map(|v| v.widgets)
 }
 
 /// The left end of the first item after the run at the taskbar's left end (see left_chain_end)
@@ -243,7 +263,7 @@ pub fn last_item_end(items: &[(i32, i32)], bar_left: i32, limit: i32, exclude: &
 /// moment), and the widget stays meanwhile, instead of being hidden until `max_age` is up.
 #[allow(clippy::too_many_arguments)]
 pub fn room(bar: HWND, bar_rect: RECT, x0: i32, x1: i32, notify: HWND, msg: u32, max_age: Duration, shown: bool) -> Option<bool> {
-    let v = items(bar, bar_rect, notify, msg, max_age)?;
+    let v = items(bar, bar_rect, notify, msg, max_age)?.buttons;
     if has_room(&v, x0, x1) {
         return Some(true);
     }
@@ -294,7 +314,7 @@ pub fn has_room(items: &[(i32, i32)], x0: i32, x1: i32) -> bool {
 
 /// The taskbar's items (left, right) in screen x, from UI Automation on a worker thread (one per
 /// taskbar); None until the first answer, then `notify` gets `msg` whenever they change.
-fn items(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -> Option<Vec<(i32, i32)>> {
+fn items(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -> Option<TaskbarItems> {
     let key = bar.0 as isize;
     let r = (bar_rect.left, bar_rect.top, bar_rect.right, bar_rect.bottom);
     let generation = LEFT_GEN.load(Ordering::SeqCst);
@@ -310,10 +330,12 @@ fn items(bar: HWND, bar_rect: RECT, notify: HWND, msg: u32, max_age: Duration) -
     if start {
         let notify = notify.0 as isize;
         std::thread::spawn(move || {
-            let (mut labelled, mut tray) = probe_items(key).unwrap_or_default();
+            let ProbedItems { mut labelled, mut tray, mut widgets } = probe_items(key).unwrap_or_default();
             labelled.sort();
             tray.sort();
-            let items: Vec<(i32, i32)> = labelled.iter().map(|&(l, r, _)| (l, r)).collect();
+            widgets.sort_unstable();
+            widgets.dedup();
+            let items = TaskbarItems { buttons: labelled.iter().map(|&(l, r, _)| (l, r)).collect(), widgets };
             let changed = {
                 let mut g = LEFT.lock().unwrap_or_else(|e| e.into_inner());
                 let m = g.get_or_insert_with(HashMap::new);
@@ -365,12 +387,18 @@ pub fn left_chain_end(items: &[(i32, i32)], bar_left: i32, bar_h: i32) -> i32 {
     end
 }
 
-/// The taskbar's own items (buttons), as (left, right) in screen x: not the notification area,
-/// not containers spanning a large part of the taskbar, and not BatteryHub's own windows.
-fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>)> {
+#[derive(Default)]
+struct ProbedItems {
+    labelled: Vec<(i32, i32, String)>,
+    tray: Vec<(i32, i32)>,
+    widgets: Vec<(i32, i32)>,
+}
+
+/// The taskbar's buttons, tray icons and Widgets button, as (left, right) in screen x.
+fn probe_items(bar: isize) -> Option<ProbedItems> {
     unsafe {
         let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let found = (|| -> windows::core::Result<(Vec<(i32, i32, String)>, Vec<(i32, i32)>)> {
+        let found = (|| -> windows::core::Result<ProbedItems> {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let root = uia.ElementFromHandle(HWND(bar as *mut _))?;
             let rb = root.CurrentBoundingRectangle()?;
@@ -378,6 +406,7 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>)>
             let all = root.FindAll(TreeScope_Descendants, &uia.CreateTrueCondition()?)?;
             let mut out = Vec::new();
             let mut tray = Vec::new();
+            let mut widgets = Vec::new();
             for i in 0..all.Length()? {
                 let e = all.GetElement(i)?;
                 let b = e.CurrentBoundingRectangle()?;
@@ -400,6 +429,11 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>)>
                 if e.CurrentProcessId().is_ok_and(|p| p as u32 == std::process::id()) {
                     continue;
                 }
+                if matches!(id.as_str(), "AugmentedEntryPointButton" | "WidgetsButton")
+                    || matches!(class.as_str(), "AugmentedEntryPointButton" | "Taskbar.AugmentedEntryPointButton")
+                {
+                    widgets.push((b.left, b.right));
+                }
                 // A system-tray icon is not a task button. Remember its place as well: privacy
                 // indicators appear and disappear without moving the tray window, and a cached tray
                 // edge from before the change would put the widget in the wrong place.
@@ -420,7 +454,7 @@ fn probe_items(bar: isize) -> Option<(Vec<(i32, i32, String)>, Vec<(i32, i32)>)>
                 out.push((b.left, b.right, label));
             }
             drop_inside_tray(&mut out, &tray);
-            Ok((out, tray))
+            Ok(ProbedItems { labelled: out, tray, widgets })
         })();
         if init {
             CoUninitialize();
@@ -468,6 +502,14 @@ mod tests {
         // Another program's widget at 1500..1600 doesn't count.
         assert_eq!(last_item_end(&[(700, 788), (1500, 1600)], 0, 1700, &[(1500, 1600)]), 788);
         assert_eq!(last_item_end(&[], 0, 1700, &[]), 0);
+    }
+
+    #[test]
+    fn weather_next_to_the_tray_is_not_the_last_task_button() {
+        let weather = (2836, 2988);
+        let buttons = vec![(895, 939), weather, (2844, 2980), (2847, 2871)];
+        assert!(has_room(&buttons, 945, 1165));
+        assert_eq!(TaskbarItems { buttons, widgets: vec![weather] }.icons_end(0, 3000, &[]), 939);
     }
 
     #[test]

@@ -2486,7 +2486,8 @@ impl App {
         // Put there with the mouse: stays there.
         let age = if lay.side != SIDE_RIGHT { ROOM_LEFT_AGE } else { ROOM_AGE };
         lay.side == SIDE_FREE
-            || batteryhub::tray_probe::room(bar, br, x0.x, x0.x + w, self.main, WM_TRAY_PROBED, age, shown).is_none_or(|r| r) && x0.x + w <= right
+            || x0.x >= br.left && x0.x + w <= right
+                && batteryhub::tray_probe::room(bar, br, x0.x, x0.x + w, self.main, WM_TRAY_PROBED, age, shown).is_none_or(|r| r)
     }
 
     /// Whether the widget in `strip` has room (see `fits_at`). One without room in the user's
@@ -3173,10 +3174,23 @@ impl App {
                 if lay.offset > 0 {
                     left -= (lay.offset as f32 * s) as i32;
                 }
-                // Other programs' widgets in the taskbar: sit left of them instead of on top.
-                avoid_widgets(bar, left, w, (4.0 * s) as i32)
+                self.avoid_right_widgets(bar, br, left, w, s)?
             }
         })
+    }
+
+    /// Keeps a right-aligned strip clear of Windows Widgets and embedded third-party widgets.
+    fn avoid_right_widgets(&self, bar: HWND, br: RECT, left: i32, w: i32, s: f32) -> Option<i32> {
+        // On a left-aligned Windows 11 taskbar, the weather can appear or resize next to the tray.
+        let age = if taskbar_centred() { ROOM_AGE } else { ROOM_LEFT_AGE };
+        let weather = batteryhub::tray_probe::widgets_spans(bar, br, self.main, WM_TRAY_PROBED, age)?;
+        let mut origin = POINT::default();
+        unsafe {
+            let _ = ClientToScreen(bar, &mut origin);
+        }
+        let mut occupied = foreign_widgets(bar);
+        occupied.extend(weather.into_iter().map(|(l, r)| (l - origin.x, r - origin.x)));
+        Some(shift_left_of(left, w, (4.0 * s) as i32, &occupied))
     }
 
     /// Some widget has a device sliding to a new place.
@@ -3957,7 +3971,12 @@ impl App {
             if sensor && let Some((from, _, to, _)) = self.device_widget_on(bar) {
                 let mut end = POINT { x: right, y: br.top };
                 let _ = ScreenToClient(bar, &mut end);
-                left = clear_of_devices(left, size.cx, (from, to), (4.0 * s) as i32, &lay, end.x);
+                let shifted = clear_of_devices(left, size.cx, (from, to), (4.0 * s) as i32, &lay, end.x);
+                left = if lay.side == SIDE_RIGHT && shifted != left {
+                    self.avoid_right_widgets(bar, br, shifted, size.cx, s).unwrap_or(shifted)
+                } else {
+                    shifted
+                };
             }
             // Narrow the task buttons so they never slide under the copy.
             let buttons = if bar == self.taskbar { w!("ReBarWindow32") } else { w!("WorkerW") };
@@ -8207,13 +8226,6 @@ fn foreign_widgets(bar: HWND) -> Vec<(i32, i32)> {
     out
 }
 
-/// Moves a strip of width `w` that would start at `left` further left until it overlaps none
-/// of the other widgets, keeping `gap` px between them.
-fn avoid_widgets(bar: HWND, left: i32, w: i32, gap: i32) -> i32 {
-    let others = foreign_widgets(bar);
-    shift_left_of(left, w, gap, &others)
-}
-
 /// Compact widget, from the pieces (device, height): the tallest icon (a device's first piece)
 /// and the tallest piece under one, over the devices that have both. Used by every device, so all
 /// levels sit on one line (#845, #821).
@@ -8756,9 +8768,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_TRAY_PROBED => {
                 with_app(|a| {
-                    if a.align_left {
-                        a.place();
-                    }
+                    a.place();
                     a.sync_mirrors();
                 });
                 trim_memory();
@@ -8859,6 +8869,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+                batteryhub::tray_probe::left_refresh_soon();
                 with_app(|a| {
                     a.refresh_settings(); // light/dark taskbar
                     a.paint(); // or DPI changed
@@ -9489,6 +9500,16 @@ mod tests {
         assert_eq!(shift_left_of(1560, 100, 4, &[(1550, 1650)]), 1446);
         // Two widgets side by side: ends left of both.
         assert_eq!(shift_left_of(1560, 100, 4, &[(1550, 1650), (1400, 1500)]), 1296);
+    }
+
+    #[test]
+    fn weather_next_to_the_tray_leaves_room_for_battery_levels() {
+        let weather = [(1450, 1542)];
+        let width = 220;
+        let left = shift_left_of(1630 - width, width, 4, &weather);
+        assert_eq!(left + width, 1446);
+        assert!(batteryhub::tray_probe::has_room(&[(740, 792), weather[0]], left, left + width));
+        assert_eq!(shift_left_of(1630 - width, width, 4, &[(12, 104)]), 1630 - width);
     }
 
     #[test]
