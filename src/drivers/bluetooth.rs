@@ -75,6 +75,10 @@ fn is_duplicate(candidate: &DeviceStatus, existing: &[DeviceStatus]) -> bool {
     existing.iter().any(|o| o.key == candidate.key || (o.connected && !o.key.starts_with("bt:") && o.name == candidate.name))
 }
 
+fn unique_phone_card<T>(names: &BTreeMap<&str, usize>, name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    (names.get(name) == Some(&1)).then(|| read(name)).flatten()
+}
+
 fn apply_fast_pair(s: &mut DeviceStatus, b: &ble::FastPairBattery) {
     let (mut dis, mut chg) = (-1, -1);
     for (p, c) in [(b.left, b.left_chg), (b.right, b.right_chg)] {
@@ -259,7 +263,7 @@ pub fn poll(ctx: &mut PollContext) {
     // Windows' level stays the fallback. Connected phones only, read once per poll.
     let mut phones = Vec::new();
     for (cid, name) in &container_name {
-        if reported.contains(cid) || !container_conn.get(cid).copied().unwrap_or(false) {
+        if !container_conn.get(cid).copied().unwrap_or(false) {
             continue;
         }
         let phone = container_cod.get(cid).is_some_and(|&c| kind_from_class_of_device(c) == DeviceKind::Phone)
@@ -267,24 +271,28 @@ pub fn poll(ctx: &mut PollContext) {
         if !phone {
             continue;
         }
-        let Some(&addr) = container_le.get(cid).or_else(|| container_addr.get(cid)) else { continue };
+        let addr = container_le.get(cid).or_else(|| container_addr.get(cid)).copied();
         phones.push((addr, cid, name));
     }
-    let addresses: BTreeSet<_> = phones.iter().map(|(addr, _, _)| *addr).collect();
+    let addresses: BTreeSet<_> = phones.iter().filter(|(_, cid, _)| !reported.contains(*cid)).filter_map(|(addr, _, _)| *addr).collect();
     let levels: BTreeMap<_, _> = crate::device::bluetooth_reads(addresses.into_iter().collect(), |addr| {
         (addr, ble::read_gatt_battery(addr).map(|pct| (pct, crate::history::now_secs())))
     })
         .into_iter().collect();
-    for (addr, cid, name) in phones {
-        if let Some(&Some((pct, measured_at))) = levels.get(&addr) {
+    for &(addr, cid, name) in &phones {
+        if !reported.contains(cid) && let Some((pct, measured_at)) = addr.and_then(|addr| levels.get(&addr).copied().flatten()) {
             battery
                 .insert(cid.clone(), Found { pct, name: strip_service_suffix(name.clone()), connected: true, measured_at: Some(measured_at) });
         }
     }
+    let mut names = BTreeMap::new();
+    for (_, _, name) in &phones {
+        *names.entry(name.as_str()).or_insert(0usize) += 1;
+    }
 
     let (mut watching, mut waited) = (false, false);
     // A speaker without a battery property still gets an entry (with an unknown level).
-    let cids: BTreeSet<&String> = battery.keys().chain(speakers.iter()).collect();
+    let cids: BTreeSet<&String> = battery.keys().chain(speakers.iter()).chain(phones.iter().map(|(_, cid, _)| *cid)).collect();
     for cid in cids {
         if reported.contains(cid) {
             continue;
@@ -345,9 +353,11 @@ pub fn poll(ctx: &mut PollContext) {
                 apply_fast_pair(&mut s, &b);
             }
         }
-        if s.kind == DeviceKind::Phone
-            && let Some(reading) = phone_link::reading(&s.name)
-        {
+        let link = if s.kind == DeviceKind::Phone { unique_phone_card(&names, &s.name, phone_link::reading) } else { None };
+        if found.is_none() && !speakers.contains(cid) && link.is_none() {
+            continue;
+        }
+        if let Some(reading) = link {
             s.percent = reading.percent;
             // Phone Link exposes the cache file's write time, not the phone's measurement time.
             s.measured_at = None;
@@ -362,6 +372,12 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_card_can_supply_a_level_for_one_phone_without_a_bluetooth_reading() {
+        assert_eq!(unique_phone_card(&BTreeMap::from([("Phone", 1)]), "Phone", |_| Some(80)), Some(80));
+        assert_eq!(unique_phone_card(&BTreeMap::from([("Phone", 2)]), "Phone", |_| panic!("ambiguous device")), None::<u8>);
+    }
 
     #[test]
     fn only_a_connected_row_of_the_same_name_hides_the_bluetooth_one() {

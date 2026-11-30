@@ -553,6 +553,7 @@ const DEVICE_SUBKEYS: &[&str] = &[
     "Warn5",
     "BatteryAlerts",
     "RedIcon",
+    "BudsLayout",
     "IconColor",
     "IconFile",
     "Hover",
@@ -1359,10 +1360,12 @@ mod tests {
         set("Known", "mouse", "a mouse");
         set("Known", "keys", "a keyboard");
         set("IconColor", "mouse", "red");
+        assert!(set_buds_style(&key, "mouse", BudsStyle::Bars));
         set("Names", "keys", "My keys");
         move_device_settings(&key, "mouse", "keys").unwrap();
         set_merged(&key, "mouse", "keys");
         assert_eq!((get("IconColor", "keys").as_deref(), get("IconColor", "mouse")), (Some("red"), None));
+        assert_eq!(buds_style(&key, "keys"), BudsStyle::Bars);
         set("Known", "keys", "a mouse"); // read while joined
         clear_merged(&key, "mouse");
         restore_device_settings(&key, "mouse", "keys").unwrap();
@@ -1371,6 +1374,10 @@ mod tests {
         assert_eq!(get("Names", "keys").as_deref(), Some("My keys"));
         assert_eq!(get("Known", "keys").as_deref(), Some("a keyboard"));
         assert_eq!(get("Known", "mouse").as_deref(), Some("a mouse"));
+        assert_eq!(buds_style(&key, "mouse"), BudsStyle::Bars);
+        assert_eq!(buds_style(&key, "keys"), BudsStyle::default());
+        forget_device(&key, "mouse");
+        assert_eq!(buds_style(&key, "mouse"), BudsStyle::default());
         assert!(inst::delete_tree(HKCU, &key));
     }
 

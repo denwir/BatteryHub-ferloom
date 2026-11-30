@@ -6566,9 +6566,9 @@ impl App {
 
     /// "Delete device" in the dashboard: forgets a disconnected device altogether (measurements,
     /// settings and its entry). A device that is connected right now is left alone.
-    fn delete_device(&mut self, key: &str) {
+    fn delete_device(&mut self, key: &str) -> bool {
         if self.devices.get(key).is_some_and(|t| t.status.connected) {
-            return;
+            return false;
         }
         self.devices.remove(key);
         self.order.retain(|k| k != key);
@@ -6584,6 +6584,7 @@ impl App {
         self.paint();
         self.send_to_dashboards();
         dbg_log(&format!("device {key} deleted"));
+        true
     }
 
     /// Devices kept on the taskbar that are not there at start-up: shown dimmed with their last
@@ -9730,7 +9731,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     with_app(|a| a.reset_history(&key));
                 } else if cds.dwData == batteryhub::dashboard::COPY_DELETE && !cds.lpData.is_null() {
                     let key = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
-                    with_app(|a| a.delete_device(&key));
+                    let deleted = with_app(|a| a.delete_device(&key)).unwrap_or(false);
+                    return LRESULT(if deleted { batteryhub::dashboard::COPY_DELETED as isize } else { 0 });
                 } else if cds.dwData == batteryhub::dashboard::COPY_RESET_ICON && !cds.lpData.is_null() {
                     let key = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
                     reset_icon(&key);
