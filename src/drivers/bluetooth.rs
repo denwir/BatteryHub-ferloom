@@ -226,6 +226,7 @@ pub fn poll(ctx: &mut PollContext) {
     // read first, also when Windows has a level: Windows keeps the level a phone sent over HFP until
     // it sends another, which can stay old for a long time (e.g. at 15 % while it charges at 30 %).
     // Windows' level stays the fallback. Connected phones only, read once per poll.
+    let mut phones = Vec::new();
     for (cid, name) in &container_name {
         if reported.contains(cid) || !container_conn.get(cid).copied().unwrap_or(false) {
             continue;
@@ -236,7 +237,13 @@ pub fn poll(ctx: &mut PollContext) {
             continue;
         }
         let Some(&addr) = container_le.get(cid).or_else(|| container_addr.get(cid)) else { continue };
-        if let Some(pct) = ble::read_gatt_battery(addr) {
+        phones.push((addr, cid, name));
+    }
+    let addresses: BTreeSet<_> = phones.iter().map(|(addr, _, _)| *addr).collect();
+    let levels: BTreeMap<_, _> = crate::device::bluetooth_reads(addresses.into_iter().collect(), |addr| (addr, ble::read_gatt_battery(addr)))
+        .into_iter().collect();
+    for (addr, cid, name) in phones {
+        if let Some(&Some(pct)) = levels.get(&addr) {
             battery.insert(cid.clone(), Found { pct, name: strip_service_suffix(name.clone()), connected: true });
         }
     }

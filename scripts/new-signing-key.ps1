@@ -4,10 +4,8 @@
 # Signing", Microsoft Software Key Storage Provider), marked non-exportable: it never exists as a
 # file and cannot be copied out. Its public half is written to release-signing.pub (hex X || Y),
 # which build.rs embeds in the program. From then on:
-#   * build-release.ps1 signs SHA256SUMS.txt (SHA256SUMS.txt.sig) with the key;
-#   * programs built with release-signing.pub only install updates whose checksums carry a valid
-#     signature - an update uploaded by someone else (e.g. after a GitHub account takeover) is
-#     refused even if its checksums match.
+#   * build-release.ps1 signs the versioned SHA256SUMS.txt manifest with the key;
+#   * the updater requires a valid manifest signature, version and installer checksum.
 #
 # Commit release-signing.pub. Keep a backup plan in mind: if this Windows profile is lost, the key
 # is gone, and users need a manual install of a build with a new key.

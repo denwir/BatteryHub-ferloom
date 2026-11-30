@@ -5,10 +5,8 @@
 //!  * every release asset must come from `https://github.com/<REPO>/releases/download/`, and
 //!    every redirect must stay on HTTPS and on GitHub's own hosts;
 //!  * the release must have SHA256SUMS.txt listing the setup, and the setup's SHA-256 must match;
-//!  * when this build carries a release-signing public key (see scripts/new-signing-key.ps1),
-//!    SHA256SUMS.txt must also carry a valid ECDSA P-256 signature (SHA256SUMS.txt.sig) made with
-//!    the matching private key. Checksums from the same place as the file only catch a broken
-//!    download; the signature also catches a release someone else uploaded;
+//!  * SHA256SUMS.txt must identify the product and version and carry a valid ECDSA P-256
+//!    signature (SHA256SUMS.txt.sig) made with the publisher's private key;
 //!  * the downloaded file stays open, with writing and deleting denied, from the hash check until
 //!    the setup has started, so it cannot be swapped in between.
 //!
@@ -28,8 +26,9 @@ const SETUP_PREFIX: &str = "BatteryHub-Taskbar-Setup-";
 /// Largest download accepted (the setup is about 1 MB).
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Public key (X || Y, 64 bytes, hex) of the release-signing key, set at build time from
-/// `release-signing.pub` when that file exists. None: releases are checked with SHA-256 only.
+/// `release-signing.pub` when that file exists. Builds without this key cannot install updates.
 const RELEASE_KEY_HEX: Option<&str> = option_env!("BH_RELEASE_KEY");
+const MANIFEST_HEADER: &str = "# BatteryHub-Taskbar ";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -58,6 +57,13 @@ pub fn check() -> Check {
         Ok(r) => Check::UpToDate { latest: r.version },
         Err(e) => Check::Failed(e),
     }
+}
+
+fn valid_version(version: &str) -> bool {
+    (2..=4).contains(&version.split('.').count()) && version.split('.').all(|part| {
+        !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()) && part.parse::<u16>().is_ok()
+            && (part == "0" || !part.starts_with('0'))
+    })
 }
 
 fn latest_release() -> Result<Release, String> {
@@ -136,7 +142,7 @@ fn split_objects(json: &str) -> Vec<&str> {
 fn parse_release(json: &str) -> Option<Release> {
     let tag = json_string(json, "tag_name")?;
     let version = tag.trim_start_matches(['v', 'V']).to_string();
-    if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
+    if !valid_version(&version) {
         return None;
     }
     let page_url = json_string(json, "html_url")
@@ -246,17 +252,15 @@ pub fn download(r: &Release) -> Result<Verified, String> {
     if !is_release_asset(&r.setup_url) {
         return Err("the release's setup is not on this project's GitHub release page".into());
     }
-    let sums_url = r.sums_url.as_ref().ok_or("the release has no SHA256SUMS.txt, so the setup cannot be verified - it was not started")?;
-    let sums_raw = http_get(sums_url)?;
-    if let Some(key) = release_key() {
-        let sig_url = r.sig_url.as_ref().ok_or("the release is not signed (no SHA256SUMS.txt.sig) - the setup was not started")?;
-        let sig = http_get(sig_url)?;
-        if !verify_signature(&sums_raw, &decode_sig(&sig).ok_or("the release signature is damaged")?, &key) {
-            return Err("the release signature does not match this program's release key - the setup was not started".into());
-        }
+    let sums_url = r.sums_url.as_deref().filter(|url| is_release_asset(url) && file_name(url) == "SHA256SUMS.txt")
+        .ok_or("the release has no trusted SHA256SUMS.txt - the setup was not started")?;
+    let sig_url = r.sig_url.as_deref().filter(|url| is_release_asset(url) && file_name(url) == "SHA256SUMS.txt.sig")
+        .ok_or("the release has no trusted SHA256SUMS.txt.sig - the setup was not started")?;
+    let key = release_key().ok_or("this build has no trusted release-signing key - install the update manually")?;
+    let expected = signed_manifest_hash(r, &http_get(sums_url)?, &http_get(sig_url)?, &key)?;
+    if file_name(&r.setup_url) != r.setup_name {
+        return Err("the setup filename does not match the signed manifest".into());
     }
-    let sums = String::from_utf8_lossy(&sums_raw).to_string();
-    let expected = expected_hash(&sums, &r.setup_name).ok_or("the release's SHA256SUMS.txt does not list the setup")?;
     let data = http_get(&r.setup_url)?;
     let actual = sha256_hex(&data)?;
     if actual != expected {
@@ -274,6 +278,31 @@ pub fn download(r: &Release) -> Result<Verified, String> {
         return Err("the saved setup changed after it was verified - it was not started".into());
     }
     Ok(Verified { path, _lock: lock })
+}
+
+/// Both prompted and silent updates require a newer version. The installer's explicit version
+/// picker uses `download` directly so users can still select a signed older version.
+pub fn download_update(r: &Release) -> Result<Verified, String> {
+    if !valid_version(&r.version) || !crate::install::version_cmp(&r.version, crate::install::VERSION).is_gt() {
+        return Err("the update is not newer than this build - the setup was not started".into());
+    }
+    download(r)
+}
+
+fn signed_manifest_hash(r: &Release, data: &[u8], signature: &[u8], key: &[u8; 64]) -> Result<String, String> {
+    let sig = decode_sig(signature).ok_or("the release signature is damaged")?;
+    if !verify_signature(data, &sig, key) {
+        return Err("the release signature does not match this program's release key - the setup was not started".into());
+    }
+    let sums = std::str::from_utf8(data).map_err(|_| "the signed release manifest is not valid UTF-8")?;
+    let version = sums.lines().next().and_then(|header| header.strip_prefix(MANIFEST_HEADER))
+        .filter(|version| valid_version(version) && valid_version(&r.version) && crate::install::version_cmp(version, &r.version).is_eq())
+        .ok_or("the signed manifest does not identify this product and release version")?;
+    let setup_name = format!("{SETUP_PREFIX}{}.exe", crate::install::label_of(version));
+    if r.setup_name != setup_name {
+        return Err("the setup filename does not match the signed release version".into());
+    }
+    expected_hash(sums, &setup_name).ok_or_else(|| "the signed release manifest does not list the setup".into())
 }
 
 /// Opens `path` for reading with only read sharing: no one can write, rename or delete it.
@@ -580,6 +609,15 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_and_non_newer_updates_are_rejected_before_download() {
+        let r = parse_release(SAMPLE).unwrap();
+        assert!(download(&r).unwrap_err().contains("SHA256SUMS.txt.sig"));
+        let mut current = r;
+        current.version = crate::install::VERSION.into();
+        assert!(download_update(&current).unwrap_err().contains("not newer"));
+    }
+
+    #[test]
     fn response_url_failure_prevents_read_and_long_urls_are_supported() {
         let get_url = || query_http_string("response URL", |_, _| Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005_u32 as i32))));
         assert!(checked_response("github.com", get_url, || -> Result<(), String> { panic!("body must not be read") }).is_err());
@@ -675,7 +713,9 @@ mod tests {
             let mut k = BCRYPT_KEY_HANDLE::default();
             BCryptGenerateKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, &mut k, 256, 0).ok().unwrap();
             BCryptFinalizeKeyPair(k, 0).ok().unwrap();
-            let data = b"0123  BatteryHub-Taskbar-Setup-v9.exe\n";
+            let digest = "ab".repeat(32);
+            let manifest = format!("{MANIFEST_HEADER}1.5.0\r\n{digest}  BatteryHub-Taskbar-Setup-v1.5.exe\r\n");
+            let data = manifest.as_bytes();
             let hash = sha256(data).unwrap();
             let mut sig = vec![0u8; 64];
             let mut n = 0u32;
@@ -685,6 +725,13 @@ mod tests {
             let _ = BCryptDestroyKey(k);
             let key: [u8; 64] = blob[8..72].try_into().unwrap();
             assert!(verify_signature(data, &sig, &key));
+            let mut release = parse_release(SAMPLE).unwrap();
+            assert_eq!(signed_manifest_hash(&release, data, &sig, &key), Ok(digest));
+            release.version = "1.6".into();
+            assert!(signed_manifest_hash(&release, data, &sig, &key).is_err());
+            release.version = "1.5".into();
+            release.setup_name = "BatteryHub-Taskbar-Setup-v1.4.exe".into();
+            assert!(signed_manifest_hash(&release, data, &sig, &key).is_err());
             assert!(!verify_signature(b"0123  BatteryHub-Taskbar-Setup-v6.exe\n", &sig, &key));
             let mut bad = sig.clone();
             bad[5] ^= 1;

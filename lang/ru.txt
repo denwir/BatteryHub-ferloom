@@ -438,3 +438,5 @@ Left and right with battery bars = Левый и правый с полоска�
 Two lines with battery bars = Две строки с полосками заряда
 Colour by level (green, yellow, red) = Цвет по уровню (зелёный, жёлтый, красный)
 One percentage (the lower one) = Один процент (меньший)
+Could not change device connections. = Не удалось изменить связи устройств.
+Could not recover device connections. = Не удалось восстановить связи устройств.

@@ -438,3 +438,5 @@ Left and right with battery bars = Links und rechts mit Akkubalken
 Two lines with battery bars = Zwei Zeilen mit Akkubalken
 Colour by level (green, yellow, red) = Farbe nach Ladestand (grün, gelb, rot)
 One percentage (the lower one) = Ein Prozentwert (der niedrigere)
+Could not change device connections. = Geräteverbindungen konnten nicht geändert werden.
+Could not recover device connections. = Geräteverbindungen konnten nicht wiederhergestellt werden.

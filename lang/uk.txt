@@ -438,3 +438,5 @@ Left and right with battery bars = Лівий і правий зі смужка�
 Two lines with battery bars = Два рядки зі смужками заряду
 Colour by level (green, yellow, red) = Колір за рівнем (зелений, жовтий, червоний)
 One percentage (the lower one) = Один відсоток (менший)
+Could not change device connections. = Не вдалося змінити зв’язки пристроїв.
+Could not recover device connections. = Не вдалося відновити зв’язки пристроїв.

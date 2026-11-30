@@ -56,6 +56,7 @@ const REGROW_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Opens the menu a notification-area icon asked for (see WM_TRAY).
 const WM_TRAY_MENU: u32 = WM_APP + 32;
+const WM_BTWATCH_DONE: u32 = WM_APP + 33;
 const WM_SYS_DONE: u32 = WM_APP + 30;
 /// A widget changed between its own style and rings for lack of room: draw it again.
 const WM_RESQUEEZE: u32 = WM_APP + 31;
@@ -602,6 +603,7 @@ struct App {
     fonts: Option<Fonts>,
     history: batteryhub::history::History,
     history_writer: batteryhub::history::HistoryWriter,
+    connection_recovery_required: bool,
     /// Last time the history was written.
     history_saved: Option<Instant>,
     tip_for: Option<usize>,
@@ -622,9 +624,15 @@ struct App {
     /// Fallback icons: device key -> (icon id, icon handle).
     tray: BTreeMap<String, (u32, HICON)>,
     /// Last Bluetooth connection signature (connect / disconnect detection).
-    bt_sig: u64,
+    bt_sig: Option<u64>,
+    bt_watch: Option<std::sync::mpsc::Receiver<u64>>,
     /// A device change arrived while a read was running: read again as soon as it finishes.
     pending_change: bool,
+    pending_poll: bool,
+    poll_generation: u64,
+    full_poll: Option<u64>,
+    poll_forget: bool,
+    poll_preview: Vec<DeviceStatus>,
     /// Receivers / cables (vid, pid) whose device reported "off" in the last read.
     offline_hw: HashSet<(u16, u16)>,
     /// Light taskbar theme and the optional extra gap (TaskbarOffset), read once and again only
@@ -2095,7 +2103,15 @@ impl App {
 
     /// Every connected device, hidden ones too (the right-click menu lists them all).
     fn connected(&self) -> Vec<DeviceStatus> {
-        self.order.iter().filter_map(|k| self.devices.get(k)).map(|t| t.status.clone()).filter(|s| s.connected).collect()
+        let mut devices: Vec<_> = self.order.iter().filter_map(|k| self.devices.get(k)).map(|t| t.status.clone()).filter(|s| s.connected).collect();
+        for s in &self.poll_preview {
+            if let Some(existing) = devices.iter_mut().find(|d| d.key == s.key) {
+                *existing = s.clone();
+            } else {
+                devices.push(s.clone());
+            }
+        }
+        devices
     }
 
     /// Renders the strip and hands it to the layered window.
@@ -4825,6 +4841,9 @@ impl App {
     /// charging state, or every 10 minutes), drops what is older than 7 days, and saves it on a
     /// worker thread at most every 10 minutes (right away while a dashboard shows it).
     fn record_history(&mut self, fresh: &[DeviceStatus]) {
+        if self.connection_recovery_required {
+            return;
+        }
         let now = batteryhub::history::now_secs();
         let gap = batteryhub::history::gap_limit(refresh_minutes());
         for s in fresh {
@@ -4860,6 +4879,9 @@ impl App {
 
     /// Stores what is kept in memory and writes the history now (exit, sign-out, sleep).
     fn save_history_now(&mut self) {
+        if self.connection_recovery_required {
+            return;
+        }
         if let Err(e) = self.history_writer.save_now(&mut self.history, &history_path()) {
             self.history_saved = None;
             dbg_log(&format!("cannot save battery history: {e}"));
@@ -5921,23 +5943,81 @@ impl App {
 
     // ---- polling -------------------------------------------------------------------------------
 
+    fn finish_bluetooth_watch(&mut self) {
+        let Some(result) = self.bt_watch.as_ref().map(|watch| watch.try_recv()) else { return };
+        match result {
+            Ok(sig) => {
+                self.bt_watch = None;
+                if refresh_on_change() && self.bt_sig.replace(sig).is_some_and(|old| old != sig) {
+                    unsafe { SetTimer(Some(self.main), TIMER_DEVCHANGE, 1500, None) };
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.bt_watch = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn start_bluetooth_watch(&mut self) {
+        self.finish_bluetooth_watch();
+        if self.bt_watch.is_some() || !refresh_on_change() {
+            return;
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        self.bt_watch = Some(receive);
+        batteryhub::window_results::spawn(self.main, WM_BTWATCH_DONE, move || {
+            let _ = send.send(batteryhub::drivers::bluetooth::connection_signature());
+        });
+    }
+
     fn start_poll(&mut self) {
         if self.polling {
-            // A read (full or quick) is running: if this one is for a device change, do it right
-            // after, instead of losing it.
-            if self.devchange || self.forget {
-                self.pending_change = true;
-            }
+            self.pending_poll = true;
+            self.pending_change |= self.devchange || self.forget;
             return;
         }
         self.polling = true;
         self.poll_alerts_valid = !self.alerts_suspended;
         // Enumerate the devices again only when something may have changed; a periodic read
         // reuses the device list (and still notices added / removed HID devices).
-        let rescan = !self.scanned || self.devchange || self.forget;
+        let devchange = std::mem::take(&mut self.devchange);
+        self.poll_forget = std::mem::take(&mut self.forget);
+        let rescan = !self.scanned || devchange || self.poll_forget;
         self.scanned = true;
-        dbg_log(&format!("poll started (device change: {}, rescan: {rescan}, interval: {} min)", self.devchange, refresh_minutes()));
-        ui::poll_async(self.main, WM_POLL_DONE, rescan);
+        dbg_log(&format!("poll started (device change: {devchange}, rescan: {rescan}, interval: {} min)", refresh_minutes()));
+        self.poll_generation = self.poll_generation.wrapping_add(1);
+        self.full_poll = Some(self.poll_generation);
+        ui::poll_async(self.main, WM_POLL_DONE, rescan, self.poll_generation);
+    }
+
+    fn accept_poll_snapshot(&mut self, snapshot: ui::PollSnapshot) {
+        if self.full_poll != Some(snapshot.generation) {
+            return;
+        }
+        if snapshot.complete {
+            self.full_poll = None;
+            self.poll_preview.clear();
+            self.on_result(snapshot.devices);
+            return;
+        }
+        let mut devices = snapshot.devices;
+        apply_legacy_receiver_keys(&mut devices);
+        // The final snapshot alone handles joined connections, disappearances, history and alerts.
+        devices.retain(|s| s.connected && !settings::is_merged(&self.merged, &s.key)
+            && (s.percent != 0 || !self.devices.get(&s.key).is_some_and(|old| old.status.percent > 5)));
+        for s in &mut devices {
+            if let Some(name) = self.names.get(&s.key) { s.name.clone_from(name); }
+        }
+        self.poll_preview = devices;
+        self.paint();
+    }
+
+    fn start_pending_poll(&mut self) {
+        let rescan = std::mem::take(&mut self.pending_change);
+        let poll = std::mem::take(&mut self.pending_poll);
+        if rescan || poll {
+            self.devchange |= rescan;
+            self.start_poll();
+        }
     }
 
     /// Hardware whose state can change without a Windows device notification.
@@ -6075,10 +6155,7 @@ impl App {
             self.offline_hw.remove(id);
         }
         self.merge(fresh);
-        if std::mem::take(&mut self.pending_change) {
-            self.devchange = true;
-            self.start_poll();
-        }
+        self.start_pending_poll();
     }
 
     /// Adds / updates the devices of a read; devices reporting "off" are removed and their
@@ -6665,8 +6742,7 @@ impl App {
         self.polling = false;
         self.loaded = true;
         self.manual = false;
-        self.devchange = false;
-        if std::mem::take(&mut self.forget) {
+        if std::mem::take(&mut self.poll_forget) {
             self.devices.retain(|k, _| self.kept.contains(k));
             self.order.retain(|k| self.kept.contains(k));
         }
@@ -6703,10 +6779,7 @@ impl App {
         self.merge(fresh);
         let live: HashSet<String> = self.devices.keys().cloned().collect();
         self.ring_charge.retain(|k, _| live.contains(k));
-        if std::mem::take(&mut self.pending_change) {
-            self.devchange = true;
-            self.start_poll();
-        }
+        self.start_pending_poll();
         if let Some(pair) = self.find_duplicate_pair() {
             self.duplicate_prompt = Some(pair);
             let _ = unsafe { PostMessageW(Some(self.main), WM_SAME_NAME_PROMPT, WPARAM(0), LPARAM(0)) };
@@ -6971,7 +7044,7 @@ fn on_update_checked(main: HWND, check: batteryhub::update::Check) {
         // Automatic check with "Install updates silently": download and install, show nothing.
         Check::Available(r) if silent && silent_install() => {
             UPDATE_QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
-            batteryhub::window_results::spawn(main, WM_UPDATE_DOWNLOADED, move || batteryhub::update::download(&r));
+            batteryhub::window_results::spawn(main, WM_UPDATE_DOWNLOADED, move || batteryhub::update::download_update(&r));
         }
         Check::Available(r) => {
             let text = trf(
@@ -6979,7 +7052,7 @@ fn on_update_checked(main: HWND, check: batteryhub::update::Check) {
                 &[("current", &version_label()), ("new", &label_of(&r.version))],
             );
             if message(main, &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
-                batteryhub::window_results::spawn(main, WM_UPDATE_DOWNLOADED, move || batteryhub::update::download(&r));
+                batteryhub::window_results::spawn(main, WM_UPDATE_DOWNLOADED, move || batteryhub::update::download_update(&r));
             } else {
                 UPDATE_BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
             }
@@ -8607,8 +8680,7 @@ fn join_devices(from: &DeviceStatus, to: &DeviceStatus) {
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
         )
     };
-    if answer == IDYES {
-        perform_join(from, to);
+    if answer == IDYES && perform_join(from, to) {
         if !to.connected {
             // Read again: the live connection now shows under the one that is off.
             with_app(|a| a.manual_refresh(true));
@@ -8633,24 +8705,99 @@ fn on_same_name_prompt() {
     }
 }
 
-fn perform_join(from: &DeviceStatus, to: &DeviceStatus) {
-    with_app(|a| {
-        a.save_history_now();
+fn connection_journal() -> std::path::PathBuf {
+    history_path().with_file_name("ConnectionChange.bin")
+}
+
+fn recover_connection_change() -> std::io::Result<()> {
+    restore_connection_journal(&connection_journal(), &history_path(), SETTINGS_KEY)
+}
+
+fn restore_connection_journal(path: &std::path::Path, history_path: &std::path::Path, settings_key: &str) -> std::io::Result<()> {
+    use std::io::Error;
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let bytes = data.strip_prefix(b"BHC1").ok_or_else(|| Error::other("Invalid connection journal"))?;
+    let (size, bytes) = bytes.split_at_checked(4).ok_or_else(|| Error::other("Truncated connection journal"))?;
+    let size = u32::from_le_bytes(size.try_into().unwrap()) as usize;
+    let (history, registry) = bytes.split_at_checked(size).ok_or_else(|| Error::other("Truncated connection history"))?;
+    if !history.starts_with(b"BHH2") { return Err(Error::other("Invalid connection history")); }
+    let backup = settings::ConnectionBackup::decode(registry).ok_or_else(|| Error::other("Invalid connection settings"))?;
+    backup.restore(settings_key)?;
+    batteryhub::history::write_atomic(history_path, history)?;
+    std::fs::remove_file(path)
+}
+
+fn change_connections(
+    names: &[&str],
+    edit: impl FnOnce(&mut batteryhub::history::History) -> std::io::Result<()>,
+) -> bool {
+    let Some((main, result)) = with_app(|a| {
+        let result = (|| -> std::io::Result<()> {
+            let path = connection_journal();
+            if a.connection_recovery_required || path.try_exists()? {
+                return Err(std::io::Error::other("An earlier connection change requires recovery"));
+            }
+            let history_file = history_path();
+            a.history_writer.save_now(&mut a.history, &history_file)?;
+            let history = a.history.encode();
+            let size = u32::try_from(history.len()).map_err(std::io::Error::other)?;
+            let backup = settings::ConnectionBackup::capture(SETTINGS_KEY, names)?;
+            let mut journal = b"BHC1".to_vec();
+            journal.extend_from_slice(&size.to_le_bytes());
+            journal.extend_from_slice(&history);
+            journal.extend(backup.encode());
+            batteryhub::history::write_atomic(&path, &journal)?;
+
+            let mut changed = a.history.clone();
+            let commit = (|| -> std::io::Result<()> {
+                edit(&mut changed)?;
+                settings::flush_connections(SETTINGS_KEY)?;
+                changed.save_to(&history_file)?;
+                std::fs::remove_file(&path)
+            })();
+            if let Err(e) = commit {
+                if let Err(recovery) = recover_connection_change() {
+                    a.connection_recovery_required = true;
+                    return Err(std::io::Error::other(format!("{e}. Connection recovery is pending: {recovery}")));
+                }
+                return Err(e);
+            }
+            a.history = changed;
+            a.card_cache.clear();
+            batteryhub::dashboard::notify_history_changed();
+            Ok(())
+        })();
+        (a.main, result)
+    }) else { return false };
+    if let Err(e) = result {
+        message(main, &format!("{}\n{e}", tr("Could not change device connections.")), MB_OK | MB_ICONERROR);
+        if with_app(|a| a.connection_recovery_required) == Some(true) {
+            unsafe { let _ = PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+        }
+        return false;
+    }
+    reload_after_merge();
+    true
+}
+
+fn perform_join(from: &DeviceStatus, to: &DeviceStatus) -> bool {
+    if from.key == to.key { return false; }
+    change_connections(&[&from.key, &to.key], |history| {
         // Both as they were, for a separation; the kept one from before its first join only.
         if !settings::merged_targets(SETTINGS_KEY).values().any(|t| *t == to.key) {
-            a.history.keep_before_join(&to.key);
+            history.keep_before_join(&to.key);
         }
-        a.history.keep_before_join(&from.key);
-        a.history.merge_series(&from.key, &to.key, batteryhub::history::gap_limit(refresh_minutes()));
-        a.history.mark_dirty();
-        a.save_history_now();
-        batteryhub::dashboard::notify_history_changed();
-    });
-    settings::move_device_settings(SETTINGS_KEY, &from.key, &to.key);
-    settings::set_merged(SETTINGS_KEY, &from.key, &to.key);
-    settings::clear_separated(SETTINGS_KEY, &from.key);
-    settings::clear_separated(SETTINGS_KEY, &to.key);
-    reload_after_merge();
+        history.keep_before_join(&from.key);
+        history.merge_series(&from.key, &to.key, batteryhub::history::gap_limit(refresh_minutes()));
+        settings::move_device_settings(SETTINGS_KEY, &from.key, &to.key)?;
+        settings::set_connection_flag(SETTINGS_KEY, "Merged", &from.key, &to.key)?;
+        settings::clear_connection_flag(SETTINGS_KEY, "Separated", &from.key)?;
+        settings::clear_connection_flag(SETTINGS_KEY, "Separated", &to.key)
+    })
 }
 
 /// Undoes a join (#644). The menu entry is on the kept device, so clear every connection joined into
@@ -8666,30 +8813,28 @@ fn separate_device(key: &str) {
     if !keys.iter().any(|k| k == key) {
         keys.push(key.to_string());
     }
-    for member in &keys {
-        settings::clear_merged(SETTINGS_KEY, member);
-        if let Some(target) = map.get(member) {
-            settings::restore_device_settings(SETTINGS_KEY, member, target);
+    let mut touched: Vec<&str> = keys.iter().map(String::as_str).collect();
+    touched.extend(keys.iter().filter_map(|key| map.get(key).map(String::as_str)));
+    touched.sort_unstable();
+    touched.dedup();
+    if change_connections(&touched, |history| {
+        for member in &keys {
+            settings::clear_connection_flag(SETTINGS_KEY, "Merged", member)?;
+            if let Some(target) = map.get(member) {
+                settings::restore_device_settings(SETTINGS_KEY, member, target)?;
+            }
+            settings::set_connection_flag(SETTINGS_KEY, "Separated", member, "1")?;
+            history.back_to_before_join(member);
         }
+        Ok(())
+    }) {
+        with_app(|a| a.manual_refresh(true));
     }
-    settings::mark_separated(SETTINGS_KEY, &keys);
-    with_app(|a| {
-        for k in &keys {
-            a.history.back_to_before_join(k);
-        }
-        a.history.mark_dirty();
-        a.save_history_now();
-        a.card_cache.clear();
-        batteryhub::dashboard::notify_history_changed();
-    });
-    reload_after_merge();
-    // The joined connection was removed from the strip while merged. Read again right away so both
-    // devices appear at once instead of waiting for the next interval.
-    with_app(|a| a.manual_refresh(true));
 }
 
 fn reload_after_merge() {
     with_app(|a| {
+        a.poll_preview.clear();
         // Joining and separating change what is saved about a connection: write it again.
         a.known_saved.clear();
         a.merged = settings::merged_targets(SETTINGS_KEY);
@@ -9234,7 +9379,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_POLL_DONE => {
                 let Some(devices) = batteryhub::window_results::take(hwnd, msg, wp) else { return LRESULT(0) };
-                with_app(|a| a.on_result(devices));
+                with_app(|a| a.accept_poll_snapshot(devices));
                 LRESULT(0)
             }
             WM_SAME_NAME_PROMPT => {
@@ -9318,17 +9463,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         let _ = KillTimer(Some(hwnd), TIMER_AUTO_UPDATE);
                         check_for_updates(hwnd, true);
                     }
-                    TIMER_BTWATCH => {
-                        // Bluetooth connect / disconnect does not add or remove device nodes, so
-                        // Windows sends no device-change message for it: compare a signature.
-                        if refresh_on_change() {
-                            let sig = batteryhub::drivers::bluetooth::connection_signature();
-                            if sig != a.bt_sig {
-                                a.bt_sig = sig;
-                                SetTimer(Some(hwnd), TIMER_DEVCHANGE, 1500, None);
-                            }
-                        }
-                    }
+                    TIMER_BTWATCH => a.start_bluetooth_watch(),
                     _ => a.tick(),
                 });
                 LRESULT(0)
@@ -9345,6 +9480,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     SetTimer(Some(hwnd), TIMER_DEVCHANGE, 1500, None);
                 }
                 LRESULT(1)
+            }
+            WM_BTWATCH_DONE => {
+                if batteryhub::window_results::take::<()>(hwnd, msg, wp).is_some() {
+                    with_app(|a| a.finish_bluetooth_watch());
+                }
+                LRESULT(0)
             }
             WM_QUICK_DONE => {
                 let Some(devices) = batteryhub::window_results::take(hwnd, msg, wp) else { return LRESULT(0) };
@@ -9581,6 +9722,10 @@ fn main() {
         if already_running && !second_ok {
             return;
         }
+        if !already_running && let Err(e) = recover_connection_change() {
+            message(HWND::default(), &format!("{}\n{e}", tr("Could not recover device connections.")), MB_OK | MB_ICONERROR);
+            return;
+        }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // No text input anywhere: skip loading the IME / text services framework.
         let _ = windows::Win32::UI::Input::Ime::ImmDisableIME(u32::MAX);
@@ -9640,7 +9785,7 @@ fn main() {
                 // widget appears on all taskbars together as soon as their places are known.
                 a.sync_mirrors();
             }
-            a.bt_sig = batteryhub::drivers::bluetooth::connection_signature();
+            a.start_bluetooth_watch();
             a.start_poll();
             batteryhub::sysmon::init(main, WM_SYS_DONE);
             a.sync_sensor_thread();
@@ -10196,6 +10341,54 @@ mod tests {
         show(&mut app, reading(receiver, true, 60));
         assert_eq!(quick(&mut app, reading(receiver, false, -1)), 1);
         assert!(app.pending_change);
+    }
+
+    #[test]
+    fn partial_poll_only_previews_current_and_unjoined_readings() {
+        let mut app = App { full_poll: Some(7), polling: true,
+            merged: [("usb".into(), "bt".into())].into(), ..Default::default() };
+        let reading = |key: &str| DeviceStatus { key: key.into(), connected: true, percent: 72, ..Default::default() };
+        app.accept_poll_snapshot(ui::PollSnapshot { generation: 6, complete: false, devices: vec![reading("old")] });
+        assert!(app.connected().is_empty());
+        app.accept_poll_snapshot(ui::PollSnapshot { generation: 7, complete: false, devices: vec![reading("usb"), reading("mouse")] });
+        assert_eq!(app.connected().iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["mouse"]);
+        assert!(app.devices.is_empty() && app.polling && !app.history.is_dirty());
+        app.start_poll();
+        assert!(app.pending_poll);
+        assert!(!app.pending_change);
+    }
+
+    #[test]
+    fn journal_restores_registry_and_history_after_a_partial_connection_change() {
+        use batteryhub::{history, install};
+        let root = format!("Software\\BatteryHub\\TestConnectionRecovery-{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("bh-connection-{}", std::process::id()));
+        let journal_path = dir.join("ConnectionChange.bin");
+        let history_path = dir.join("History.bin");
+        let names = format!("{root}\\Names");
+        assert!(install::create(install::HKCU, &names).unwrap().set_string("source", "original"));
+        let backup = settings::ConnectionBackup::capture(&root, &["source", "target"]).unwrap();
+        let mut old_history = history::History::default();
+        old_history.record("source", 100, 55, false, false, 900);
+        let old_bytes = old_history.encode();
+        let mut journal = b"BHC1".to_vec();
+        journal.extend_from_slice(&(old_bytes.len() as u32).to_le_bytes());
+        journal.extend_from_slice(&old_bytes);
+        journal.extend(backup.encode());
+        history::write_atomic(&journal_path, &journal).unwrap();
+
+        settings::set_connection_flag(&root, "Merged", "source", "target").unwrap();
+        assert!(install::create(install::HKCU, &names).unwrap().set_string("source", "changed"));
+        history::write_atomic(&history_path, &history::History::default().encode()).unwrap();
+        restore_connection_journal(&journal_path, &history_path, &root).unwrap();
+        restore_connection_journal(&journal_path, &history_path, &root).unwrap();
+
+        assert!(!journal_path.exists());
+        assert!(settings::merged_targets(&root).is_empty());
+        assert_eq!(install::open(install::HKCU, &names, false).unwrap().get("source").as_deref(), Some("original"));
+        assert_eq!(std::fs::read(&history_path).unwrap(), old_bytes);
+        assert!(install::delete_tree(install::HKCU, &root));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

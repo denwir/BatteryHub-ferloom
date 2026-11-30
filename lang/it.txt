@@ -438,3 +438,5 @@ Left and right with battery bars = Sinistro e destro con barre
 Two lines with battery bars = Due righe con barre
 Colour by level (green, yellow, red) = Colore in base al livello (verde, giallo, rosso)
 One percentage (the lower one) = Una sola percentuale (la più bassa)
+Could not change device connections. = Impossibile modificare le connessioni dei dispositivi.
+Could not recover device connections. = Impossibile ripristinare le connessioni dei dispositivi.

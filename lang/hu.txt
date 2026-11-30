@@ -438,3 +438,5 @@ Left and right with battery bars = Bal és jobb töltöttségi sávokkal
 Two lines with battery bars = Két sor töltöttségi sávokkal
 Colour by level (green, yellow, red) = Szín a töltöttség szerint (zöld, sárga, piros)
 One percentage (the lower one) = Egy százalék (az alacsonyabb)
+Could not change device connections. = Nem sikerült módosítani az eszközkapcsolatokat.
+Could not recover device connections. = Nem sikerült helyreállítani az eszközkapcsolatokat.

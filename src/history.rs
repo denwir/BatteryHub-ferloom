@@ -93,7 +93,7 @@ impl History {
             s.pending = None;
             s.pts.truncate(s.pts.partition_point(|p| p.t < now));
             s.pts.push(Point { flags: flags | START, ..obs });
-            self.dirty = true;
+            self.mark_dirty();
             return true;
         }
         if now - seen > gap {
@@ -705,6 +705,29 @@ mod tests {
         assert!(writer.start_write(&history, |_| Ok(()), || {}));
         writer.finish(&mut history).unwrap().unwrap();
         assert!(!history.is_dirty());
+    }
+
+    #[test]
+    fn clock_rollback_is_saved_after_an_older_background_snapshot() {
+        let dir = std::env::temp_dir().join(format!("bh-hist-rollback-{}", std::process::id()));
+        let path = dir.join("History.bin");
+        let mut history = History::default();
+        let mut writer = HistoryWriter::default();
+        history.record("mouse", 100, 80, false, false, GAP);
+        let (release, blocked) = std::sync::mpsc::channel();
+        let old_path = path.clone();
+        assert!(writer.start_write(&history, move |data| {
+            blocked.recv().unwrap();
+            write_atomic(&old_path, &data)
+        }, || {}));
+
+        assert!(history.record("mouse", 90, 75, false, false, GAP));
+        release.send(()).unwrap();
+        writer.save_now(&mut history, &path).unwrap();
+
+        let reloaded = History::decode(&std::fs::read(&path).unwrap());
+        assert_eq!(reloaded.points("mouse"), &[Point { t: 90, level: 75, flags: START }]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

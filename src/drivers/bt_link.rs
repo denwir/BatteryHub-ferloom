@@ -196,12 +196,14 @@ fn slots() -> &'static Mutex<HashMap<String, Slot>> {
 /// its own when `every` seconds have passed (a minute at most after a failed one). With
 /// `wait_first` the device's first read is waited for a few seconds.
 pub(super) fn cached(id: &str, every: u64, keep: u64, wait_first: bool, read: impl FnOnce() -> Option<Reading> + Send + 'static) -> Option<Reading> {
+    const MAX_RUNNING: usize = 6;
     let mut first = None;
     {
         let mut m = slots().lock().ok()?;
+        let can_start = m.values().filter(|slot| slot.running).count() < MAX_RUNNING;
         let slot = m.entry(id.to_string()).or_default();
         let wait = if slot.ok { every } else { every.min(60) };
-        if !slot.running && slot.tried.is_none_or(|t| t.elapsed().as_secs() >= wait) {
+        if can_start && !slot.running && slot.tried.is_none_or(|t| t.elapsed().as_secs() >= wait) {
             let (done, rx) = mpsc::channel();
             first = (wait_first && slot.tried.is_none()).then_some(rx);
             slot.running = true;
@@ -340,17 +342,20 @@ pub(super) struct Model {
 const MODELS: [Model; 6] = [sony_mdr::MODEL, nothing_ear::MODEL, soundcore::MODEL, marshall::MODEL, jbl_flip7::MODEL, galaxy_buds::MODEL];
 
 pub fn poll(ctx: &mut PollContext) {
+    let mut jobs = Vec::new();
     for d in connected() {
         let Some(m) = MODELS.iter().find(|m| (m.matches)(&d)) else { continue };
         let address = format!("{:012X}", d.addr);
         if ctx.out.iter().any(|o| o.key.ends_with(&address)) {
             continue; // already read by its own driver (moto_buds.rs, baseus.rs)
         }
-        let (read, device) = (m.read, d.clone());
-        if let Some(r) = cached(&address, m.every, m.keep, true, move || read(&device)) {
-            ctx.out.push(status(&d.container, d.name, m.kind, r));
-        }
+        jobs.push((d, m, address));
     }
+    let results = crate::device::bluetooth_reads(jobs, |(d, m, address)| {
+        let (read, device) = (m.read, d.clone());
+        cached(&address, m.every, m.keep, true, move || read(&device)).map(|r| status(&d.container, d.name, m.kind, r))
+    });
+    ctx.out.extend(results.into_iter().flatten());
 }
 
 #[cfg(test)]

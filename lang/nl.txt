@@ -438,3 +438,5 @@ Left and right with battery bars = Links en rechts met balkjes
 Two lines with battery bars = Twee regels met balkjes
 Colour by level (green, yellow, red) = Kleur naar niveau (groen, geel, rood)
 One percentage (the lower one) = Eén percentage (het laagste)
+Could not change device connections. = Apparaatverbindingen konden niet worden gewijzigd.
+Could not recover device connections. = Apparaatverbindingen konden niet worden hersteld.

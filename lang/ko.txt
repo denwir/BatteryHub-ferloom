@@ -438,3 +438,5 @@ Left and right with battery bars = 왼쪽과 오른쪽에 배터리 막대
 Two lines with battery bars = 배터리 막대 두 줄
 Colour by level (green, yellow, red) = 잔량에 따른 색 (초록, 노랑, 빨강)
 One percentage (the lower one) = 백분율 하나 (낮은 쪽)
+Could not change device connections. = 기기 연결 설정을 변경할 수 없습니다.
+Could not recover device connections. = 기기 연결 설정을 복구할 수 없습니다.

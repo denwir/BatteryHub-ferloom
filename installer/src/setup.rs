@@ -199,51 +199,119 @@ pub fn apps_values(ed: &Edition, dir: &Path, exe: &Path, setup: &Path, version: 
     ]
 }
 
-/// Keeps a verified copy of this setup next to the program and registers the app in Settings >
-/// Apps (name, version, publisher, icon, folder, uninstall commands, size).
+const INSTALL_INFO: [&str; 3] = ["InstallLocation", "Version", "InstalledOn"];
+const APPS_NUMBERS: [&str; 3] = ["NoModify", "NoRepair", "EstimatedSize"];
+
+struct RegistryBackup {
+    path: String,
+    existed: bool,
+    values: Vec<(String, Option<(u32, Vec<u8>)>)>,
+}
+
+impl RegistryBackup {
+    fn read<'a>(path: &str, names: impl IntoIterator<Item = &'a str>) -> std::io::Result<Self> {
+        let key = inst::open_checked(HKCU, path, false)?;
+        let mut values = Vec::new();
+        for name in names {
+            let value = match &key { Some(key) => key.raw_value(name)?, None => None };
+            values.push((name.to_string(), value));
+        }
+        Ok(Self { path: path.into(), existed: key.is_some(), values })
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        let key = inst::open_checked(HKCU, &self.path, false).map_err(|e| e.to_string())?;
+        for (name, value) in &self.values {
+            let describe = |e| format!("{}\\{name}: {e}", self.path);
+            let actual = match &key {
+                Some(key) => key.raw_value(name).map_err(describe)?,
+                None => None,
+            };
+            if actual != *value {
+                let writable = inst::create(HKCU, &self.path).ok_or_else(|| format!("Cannot restore {}\\{name}", self.path))?;
+                writable.restore_value(name, value.as_ref()).map_err(describe)?;
+            }
+        }
+        if !self.existed && key.as_ref().is_some_and(|key| key.values().is_empty()) {
+            drop(key);
+            let _ = inst::delete_key_if_empty(HKCU, &self.path);
+        }
+        Ok(())
+    }
+}
+
+struct StagedFile {
+    path: PathBuf,
+    staged: PathBuf,
+    previous: Option<Vec<u8>>,
+    replaced: bool,
+}
+
+impl StagedFile {
+    fn prepare(path: &Path, data: &[u8], log: &Log, progress: &dyn Fn(f32)) -> Result<Self, String> {
+        let previous = match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Cannot back up {}: {e}", path.display())),
+        };
+        let staged = path.with_extension(format!("{}.stage", std::process::id()));
+        let file = Self { path: path.into(), staged, previous, replaced: false };
+        inst::install_file(&file.staged, data, log, progress)?;
+        Ok(file)
+    }
+
+    fn commit(&mut self, log: &Log) -> Result<(), String> {
+        inst::replace_install_file(&self.staged, &self.path, log)?;
+        self.replaced = true;
+        Ok(())
+    }
+
+    fn restore(&self, log: &Log) -> Result<(), String> {
+        if !self.replaced {
+            return Ok(());
+        }
+        match &self.previous {
+            Some(bytes) => inst::install_file(&self.path, bytes, log, &|_| {}),
+            None => std::fs::remove_file(&self.path).map_err(|e| format!("Cannot remove {}: {e}", self.path.display())),
+        }
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.staged);
+    }
+}
+
 fn register_app(ed: &Edition, log: &Log, dir: &Path, exe: &Path, created: &mut Vec<String>) -> Result<(), String> {
     let setup = dir.join(SETUP_COPY);
-    let me = std::env::current_exe().map_err(|e| format!("cannot find this setup's own file: {e}"))?;
-    if same_file(&me, &setup) {
-        log.detail(format!("running from {}", setup.display()));
-    } else {
-        let bytes = std::fs::read(&me).map_err(|e| format!("cannot read this setup: {e}"))?;
-        inst::install_file(&setup, &bytes, log, &|_| {})?;
-        created.push(format!("setup     {}", setup.display()));
-    }
     let key = apps_key(ed);
     log.info(format!("Registering in Settings > Apps: HKCU\\{key}"));
     let k = inst::create(HKCU, &key).ok_or("cannot create the Settings > Apps entry")?;
     let (y, m, d, _, _) = civil(SystemTime::now());
     for (n, v) in apps_values(ed, dir, exe, &setup, inst::VERSION, &format!("{y:04}{m:02}{d:02}")) {
-        if k.set_string(n, &v) {
-            log.detail(format!("set {n:<20} = {v}"));
-        }
+        if !k.set_string(n, &v) { return Err(format!("Cannot write {key}\\{n}")); }
+        log.detail(format!("set {n:<20} = {v}"));
     }
     let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let size_kb = ((size(exe) + size(&setup)) / 1024) as u32;
     for (n, v) in [("NoModify", 1u32), ("NoRepair", 1), ("EstimatedSize", size_kb)] {
-        k.set_dword(n, v);
+        if !k.set_dword(n, v) { return Err(format!("Cannot write {key}\\{n}")); }
         log.detail(format!("set {n:<20} = {v}"));
     }
     created.push(format!("registry  HKCU\\{key}"));
     Ok(())
 }
 
-fn save_info(ed: &Edition, log: &Log, dir: &Path, created: &mut Vec<String>) {
+fn save_info(ed: &Edition, log: &Log, dir: &Path, created: &mut Vec<String>) -> Result<(), String> {
     log.info(format!("Saving install information to HKCU\\{}", ed.settings_key));
-    match inst::create(HKCU, ed.settings_key) {
-        Some(k) => {
-            for (n, v) in [("InstallLocation", dir.display().to_string()), ("Version", inst::VERSION.to_string()), ("InstalledOn", fmt_time(SystemTime::now()))]
-            {
-                if k.set_string(n, &v) {
-                    log.detail(format!("set {n:<16} = {v}"));
-                }
-            }
-            created.push(format!("registry  HKCU\\{}", ed.settings_key));
-        }
-        None => log.warn("Could not save install information."),
+    let key = inst::create(HKCU, ed.settings_key).ok_or("Could not open install information for writing")?;
+    for (name, value) in INSTALL_INFO.into_iter().zip([dir.display().to_string(), inst::VERSION.to_string(), fmt_time(SystemTime::now())]) {
+        if !key.set_string(name, &value) { return Err(format!("Cannot write {}\\{name}", ed.settings_key)); }
+        log.detail(format!("set {name:<16} = {value}"));
     }
+    created.push(format!("registry  HKCU\\{}", ed.settings_key));
+    Ok(())
 }
 
 fn shortcut(log: &Log, lnk: &Path, exe: &Path, want: bool, description: &str, created: &mut Vec<String>) {
@@ -307,6 +375,20 @@ pub fn launch(ed: &Edition, log: &Log, exe: &Path) {
 /// Installs the program in this setup. Settings, names, warning levels and the battery history
 /// are never touched (they live in the settings key and the data folder, not the program folder).
 pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices, progress: Progress) -> Result<Vec<String>, String> {
+    install_with_registration(ed, payload, log, st, c, progress, register_app)
+}
+
+fn install_with_registration(
+    ed: &Edition,
+    payload: &[u8],
+    log: &Log,
+    st: &State,
+    c: &Choices,
+    progress: Progress,
+    register: impl FnOnce(&Edition, &Log, &Path, &Path, &mut Vec<String>) -> Result<(), String>,
+) -> Result<Vec<String>, String> {
+    let _lock = inst::lock_setup(ed)?;
+    check_setup_state(ed, st)?;
     let mut created = Vec::new();
     let what = match plan(st) {
         Plan::Install => "Installing".to_string(),
@@ -315,13 +397,17 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
         Plan::Downgrade(v) => format!("Going back from v{v}"),
     };
     log.step(format!("{what}: {} v{}", ed.name, inst::VERSION));
-    progress(0.02, &tr("Closing BatteryHub if it is running"));
     let dir = if st.installed { st.dir.clone() } else { ed.default_dir() };
     let exe = dir.join(ed.exe);
-    let was_running = inst::stop_running(ed, &exe, log);
+    let setup = dir.join(SETUP_COPY);
+    let me = std::env::current_exe().map_err(|e| format!("Cannot find this setup's own file: {e}"))?;
+    let apps = RegistryBackup::read(&apps_key(ed), apps_values(ed, &dir, &exe, &setup, inst::VERSION, "").into_iter().map(|(name, _)| name).chain(APPS_NUMBERS))
+        .map_err(|e| format!("Cannot back up Apps registration: {e}"))?;
+    let info = RegistryBackup::read(ed.settings_key, INSTALL_INFO).map_err(|e| format!("Cannot back up install information: {e}"))?;
 
     progress(0.12, &tr("Preparing the install folder"));
-    if !dir.exists() {
+    let new_dir = !dir.exists();
+    if new_dir {
         std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
         log.ok(format!("Created {}", dir.display()));
     }
@@ -331,12 +417,54 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
     if st.installed {
         log.detail(format!("old: {} (v{})", exe.display(), st.version.as_deref().unwrap_or("?")));
     }
-    inst::install_file(&exe, payload, log, &|f| progress(0.15 + 0.5 * f, &tr("Installing the program file")))?;
-    created.push(format!("program   {}", exe.display()));
-
-    progress(0.68, &tr("Registering BatteryHub in Windows Settings"));
-    save_info(ed, log, &dir, &mut created);
-    register_app(ed, log, &dir, &exe, &mut created)?;
+    let prepared = (|| -> Result<_, String> {
+        let program = StagedFile::prepare(&exe, payload, log, &|f| progress(0.15 + 0.45 * f, &tr("Installing the program file")))?;
+        let setup_file = if same_file(&me, &setup) {
+            None
+        } else {
+            let bytes = std::fs::read(&me).map_err(|e| format!("Cannot read this setup: {e}"))?;
+            Some(StagedFile::prepare(&setup, &bytes, log, &|_| {})?)
+        };
+        Ok((program, setup_file))
+    })();
+    let (mut program, mut setup_file) = match prepared {
+        Ok(files) => files,
+        Err(e) => {
+            if new_dir { let _ = std::fs::remove_dir(&dir); }
+            return Err(e);
+        }
+    };
+    progress(0.62, &tr("Closing BatteryHub if it is running"));
+    let was_running = inst::stop_running(ed, &exe, log);
+    let mut registry_started = false;
+    let installed = (|| -> Result<(), String> {
+        program.commit(log)?;
+        created.push(format!("program   {}", exe.display()));
+        if let Some(file) = &mut setup_file {
+            file.commit(log)?;
+            created.push(format!("setup     {}", setup.display()));
+        }
+        progress(0.68, &tr("Registering BatteryHub in Windows Settings"));
+        registry_started = true;
+        save_info(ed, log, &dir, &mut created)?;
+        register(ed, log, &dir, &exe, &mut created)
+    })();
+    if let Err(error) = installed {
+        let mut failures = Vec::new();
+        if registry_started {
+            failures.extend([apps.restore(), info.restore()].into_iter().filter_map(Result::err));
+        }
+        if let Some(file) = setup_file.take() {
+            failures.extend(file.restore(log).err());
+        }
+        let program_restore = program.restore(log);
+        if was_running && program_restore.is_ok() { launch(ed, log, &exe); }
+        failures.extend(program_restore.err());
+        drop(program);
+        if new_dir { let _ = std::fs::remove_dir(&dir); }
+        if failures.is_empty() { return Err(error); }
+        return Err(format!("{error}. Rollback incomplete: {}", failures.join(", ")));
+    }
 
     progress(0.85, &tr("Creating shortcuts"));
     shortcut(log, &ed.start_menu_shortcut(), &exe, c.start_menu, ed.description, &mut created);
@@ -363,6 +491,14 @@ pub fn install(ed: &Edition, payload: &[u8], log: &Log, st: &State, c: &Choices,
     }
     progress(1.0, &tr("Done"));
     Ok(created)
+}
+
+fn check_setup_state(ed: &Edition, expected: &State) -> Result<(), String> {
+    let current = read_state(ed);
+    if (current.installed, &current.dir, &current.version) != (expected.installed, &expected.dir, &expected.version) {
+        return Err("The installation changed while setup was open. Reopen setup and try again.".into());
+    }
+    Ok(())
 }
 
 /// Installs another release from GitHub (an older or a newer one): its setup is downloaded and
@@ -521,6 +657,8 @@ fn remove_legacy(log: &Log, removed: &mut Vec<String>) {
 /// the user decides that in the uninstall window (or with /purge). Errors are collected and
 /// reported; whatever can be removed still is.
 pub fn uninstall(ed: &Edition, log: &Log, st: &State, purge: bool, progress: Progress) -> Result<Vec<String>, String> {
+    let _lock = inst::lock_setup(ed)?;
+    check_setup_state(ed, st)?;
     let mut removed = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     log.step(format!("Uninstalling {}", ed.name));
@@ -731,6 +869,19 @@ mod tests {
         assert!(apps.get("UninstallString").unwrap().contains(SETUP_COPY));
         drop(apps);
         assert!(st.dir.join(SETUP_COPY).exists());
+        {
+            let previous_setup = std::fs::read(st.dir.join(SETUP_COPY)).unwrap();
+            let result = install_with_registration(&ed, b"replacement", &log, &st, &c, &none, |ed, _, _, _, _| {
+                let apps = inst::open(HKCU, &apps_key(ed), true).unwrap();
+                assert!(apps.set_string("UninstallString", "partially written"));
+                Err("test registration failed".into())
+            });
+            assert_eq!(result.unwrap_err(), "test registration failed");
+            assert_eq!(std::fs::read(&st.exe).unwrap(), payload_a);
+            assert_eq!(std::fs::read(st.dir.join(SETUP_COPY)).unwrap(), previous_setup);
+            let apps = inst::open(HKCU, &apps_key(&ed), false).unwrap();
+            assert!(apps.get("UninstallString").unwrap().contains(SETUP_COPY));
+        }
         // The user's own data appears: a warning level and the history file.
         inst::create(HKCU, &format!(r"{}\Thresholds", ed.settings_key)).unwrap().set_dword("dev", 20);
         let data = batteryhub::util::data_dir(ed.short);

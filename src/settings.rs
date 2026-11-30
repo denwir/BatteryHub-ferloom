@@ -730,66 +730,8 @@ pub fn mark_duplicate_prompt_asked(settings_key: &str, a: &str, b: &str) -> bool
     inst::create(HKCU, &sub(settings_key, "SameNameAsked")).is_some_and(|k| k.set_string(&duplicate_pair_key(a, b), "1"))
 }
 
-/// Moves the settings of `from` under `to` (values already on `to` win), preserving their types.
-/// Called before set_merged; restore_device_settings undoes it.
-pub fn move_device_settings(settings_key: &str, from: &str, to: &str) {
-    // `to`'s status line is overwritten with `from`'s readings while they are one device. Kept from
-    // before the first join only.
-    if !merged_targets(settings_key).values().any(|t| t == to)
-        && let (Some(kept), Some(now)) = (inst::create(HKCU, &before_join(settings_key, "Known")), inst::open(HKCU, &sub(settings_key, "Known"), false))
-    {
-        let _ = kept.copy_value(&now, to, to);
-    }
-    for name in DEVICE_SUBKEYS.iter().chain(["Seen", "Known"].iter()) {
-        let (Some(dst), Some(src)) = (inst::create(HKCU, &sub(settings_key, name)), inst::open(HKCU, &sub(settings_key, name), false)) else {
-            continue;
-        };
-        let has_dst = dst.get(to).is_some_and(|v| !v.is_empty() && v != "0x00000000");
-        if !has_dst
-            && dst.copy_value(&src, from, to)
-            && let Some(copied) = inst::create(HKCU, &before_join(settings_key, "Copied"))
-        {
-            let _ = copied.set_string(&format!("{name}|{from}"), to);
-        }
-        // What `from` was and its name stay: separating shows it as before (#818).
-        if !matches!(*name, "Names" | "Known") {
-            if let Some(kept) = inst::create(HKCU, &before_join(settings_key, name)) {
-                let _ = kept.copy_value(&src, from, from);
-            }
-            let _ = dst.delete_value(from);
-        }
-    }
-}
-
-/// Separating `member` from `target`: `member` gets its settings back, `target` loses what the join
-/// copied onto it (unless changed since) and gets its own status line back.
-pub fn restore_device_settings(settings_key: &str, member: &str, target: &str) {
-    let copied = inst::open(HKCU, &before_join(settings_key, "Copied"), true);
-    for name in DEVICE_SUBKEYS.iter().chain(["Known"].iter()).filter(|n| !matches!(**n, "Merged" | "Separated")) {
-        let Some(now) = inst::create(HKCU, &sub(settings_key, name)) else { continue };
-        let kept = inst::open(HKCU, &before_join(settings_key, name), true);
-        if let Some(kept) = &kept
-            && now.copy_value(kept, member, member)
-        {
-            kept.delete_value(member);
-        }
-        if let Some(copied) = &copied {
-            let value = format!("{name}|{member}");
-            if copied.get(&value).as_deref() == Some(target) {
-                if now.get(target) == now.get(member) {
-                    let _ = now.delete_value(target);
-                }
-                copied.delete_value(&value);
-            }
-        }
-        if *name == "Known"
-            && let Some(kept) = &kept
-            && now.copy_value(kept, target, target)
-        {
-            kept.delete_value(target);
-        }
-    }
-}
+mod connection;
+pub use connection::{ConnectionBackup, clear_connection_flag, flush_connections, move_device_settings, restore_device_settings, set_connection_flag};
 
 /// Binds the old product-wide key to one receiver so its history and settings stay in place.
 /// If several receivers were found before a binding existed, the old key remains unassigned.
@@ -1418,12 +1360,12 @@ mod tests {
         set("Known", "keys", "a keyboard");
         set("IconColor", "mouse", "red");
         set("Names", "keys", "My keys");
-        move_device_settings(&key, "mouse", "keys");
+        move_device_settings(&key, "mouse", "keys").unwrap();
         set_merged(&key, "mouse", "keys");
         assert_eq!((get("IconColor", "keys").as_deref(), get("IconColor", "mouse")), (Some("red"), None));
         set("Known", "keys", "a mouse"); // read while joined
         clear_merged(&key, "mouse");
-        restore_device_settings(&key, "mouse", "keys");
+        restore_device_settings(&key, "mouse", "keys").unwrap();
         assert_eq!(get("IconColor", "mouse").as_deref(), Some("red"));
         assert_eq!(get("IconColor", "keys"), None);
         assert_eq!(get("Names", "keys").as_deref(), Some("My keys"));

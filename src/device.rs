@@ -651,7 +651,11 @@ pub fn poll_all_devices() -> Vec<DeviceStatus> {
 /// Queries every supported device. `rescan` = enumerate the HID devices again; otherwise the list
 /// from the last enumeration is reused (only the battery levels are read).
 pub fn poll_devices(rescan: bool) -> Vec<DeviceStatus> {
-    in_mta(|| poll_with(hid_collections(rescan)))
+    poll_devices_with_progress(rescan, |_| {})
+}
+
+pub fn poll_devices_with_progress(rescan: bool, progress: impl FnOnce(&[DeviceStatus])) -> Vec<DeviceStatus> {
+    in_mta(|| poll_with(hid_collections(rescan), progress))
 }
 
 /// Reads only the AirPods / Beats (their broadcasts): the quick read uses it so taking a bud out
@@ -666,6 +670,14 @@ pub fn poll_airpods() -> Vec<DeviceStatus> {
 
 /// Runs `f` on this thread joined to the MTA, then stops the broadcast listening.
 fn in_mta(f: impl FnOnce() -> Vec<DeviceStatus>) -> Vec<DeviceStatus> {
+    let out = with_mta(f);
+    // Broadcast listening is only needed while reading; between reads it would keep waking the
+    // process for every Bluetooth LE advertisement nearby.
+    crate::ble::stop_watcher();
+    out
+}
+
+pub(crate) fn with_mta<T>(f: impl FnOnce() -> T) -> T {
     // WinRT (BLE watcher, Windows.Gaming.Input) needs the poll thread in the MTA. The shared BLE
     // watcher outlives each poll thread, so the MTA is kept alive once for the whole process
     // (CoIncrementMTAUsage); each thread then joins it and leaves it again (balanced).
@@ -683,14 +695,26 @@ fn in_mta(f: impl FnOnce() -> Vec<DeviceStatus>) -> Vec<DeviceStatus> {
         }
     }
     let _apartment = Apartment(unsafe { windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED) }.is_ok());
-    let out = f();
-    // Broadcast listening is only needed while reading; between reads it would keep waking the
-    // process for every Bluetooth LE advertisement nearby.
-    crate::ble::stop_watcher();
-    out
+    f()
 }
 
-fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
+/// Runs independent Bluetooth reads in small groups. Preserve the input order when adding the
+/// results to the driver chain, which uses earlier entries to resolve duplicate devices.
+pub(crate) fn bluetooth_reads<T: Send, R: Send>(jobs: Vec<T>, read: impl Fn(T) -> R + Sync) -> Vec<R> {
+    const CONCURRENT_READS: usize = 3;
+    let mut jobs = jobs.into_iter();
+    let mut results = Vec::new();
+    while jobs.len() != 0 {
+        std::thread::scope(|threads| {
+            let read = &read;
+            let group: Vec<_> = jobs.by_ref().take(CONCURRENT_READS).map(|job| threads.spawn(move || with_mta(|| read(job)))).collect();
+            results.extend(group.into_iter().map(|worker| worker.join().expect("Bluetooth reader panicked")));
+        });
+    }
+    results
+}
+
+fn poll_with(colls: Vec<HidColl>, progress: impl FnOnce(&[DeviceStatus])) -> Vec<DeviceStatus> {
     let colls: Vec<HidColl> = colls.into_iter().filter(|c| !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
     let mut ctx = PollContext { colls, ..Default::default() };
     let ignored = ignored_devices();
@@ -832,6 +856,8 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::eightbitdo::poll(&mut ctx);
     drivers::hid_battery::poll(&mut ctx);
     drivers::playstation::poll(&mut ctx);
+    // Publish the fast part without closing the poll or ageing out devices still being read.
+    progress(&ctx.out);
     drivers::steam::poll(&mut ctx); // listen-only; up to 5 s per live puck slot on a full read
     drivers::moto_buds::poll(&mut ctx);
     drivers::baseus::poll(&mut ctx);

@@ -438,3 +438,5 @@ Left and right with battery bars = Vänster och höger med staplar
 Two lines with battery bars = Två rader med staplar
 Colour by level (green, yellow, red) = Färg efter nivå (grön, gul, röd)
 One percentage (the lower one) = Ett procenttal (det lägre)
+Could not change device connections. = Det gick inte att ändra enhetsanslutningarna.
+Could not recover device connections. = Det gick inte att återställa enhetsanslutningarna.

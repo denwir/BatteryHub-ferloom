@@ -316,26 +316,25 @@ fn open_link(addr: u64) -> Option<Link> {
 pub fn read_gatt_battery(addr: u64) -> Option<u8> {
     use windows::Devices::Bluetooth::BluetoothCacheMode;
     use windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus;
-    let mut m = links().lock().ok()?;
-    #[allow(clippy::map_entry)] // the lock is dropped before the failure is noted
-    if !m.contains_key(&addr) {
+    // The poll submits one job per address. Move that link out while waiting on Windows so one
+    // slow phone does not hold the cache lock for unrelated devices.
+    let cached = links().lock().ok()?.remove(&addr).map(|(link, _)| link);
+    let link = if let Some(link) = cached {
+        link
+    } else {
         if gatt_failed().lock().ok()?.get(&addr).is_some_and(|at| at.elapsed().as_secs() < GATT_RETRY_SECS) {
             return None;
         }
-        let link = open_link(addr);
-        match link {
-            Some(l) => {
-                m.insert(addr, (l, None));
-            }
+        match open_link(addr) {
+            Some(link) => link,
             None => {
-                drop(m);
                 if let Ok(mut f) = gatt_failed().lock() {
                     insert_bounded(&mut f, addr, Instant::now(), |t| *t, GATT_RETRY_SECS, 64);
                 }
                 return None;
             }
         }
-    }
+    };
     let read = |l: &Link| -> Option<u8> {
         let r = wait(l.level.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached).ok()?, 4000)?;
         if r.Status().ok()? != GattCommunicationStatus::Success {
@@ -344,21 +343,19 @@ pub fn read_gatt_battery(addr: u64) -> Option<u8> {
         }
         buffer_bytes(&r.Value().ok()?)?.first().copied().filter(|&b| b <= 100)
     };
-    let level = m.get_mut(&addr).and_then(|(link, absent_since)| {
-        *absent_since = None;
-        read(link)
-    });
+    let level = read(&link);
     crate::util::debug_log(|| format!("phone {addr:012X}: level {level:?}"));
     if level.is_none() {
         // Linked before: dropped, opened again at the next read (after a short pause).
-        m.remove(&addr);
-        drop(m);
         if let Ok(mut f) = gatt_failed().lock() {
             let back = Instant::now() - std::time::Duration::from_secs(GATT_RETRY_SECS - GATT_RETRY_KNOWN_SECS);
             insert_bounded(&mut f, addr, back, |t| *t, GATT_RETRY_SECS, 64);
         }
-    } else if let Ok(mut f) = gatt_failed().lock() {
-        f.remove(&addr);
+    } else {
+        links().lock().ok()?.insert(addr, (link, None));
+        if let Ok(mut f) = gatt_failed().lock() {
+            f.remove(&addr);
+        }
     }
     level
 }

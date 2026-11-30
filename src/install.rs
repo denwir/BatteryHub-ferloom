@@ -20,6 +20,32 @@ pub const PRODUCT: &str = "BatteryHub";
 pub const VERSION: &str = env!("BH_VERSION");
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_ONCE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
+
+pub struct SetupLock(windows::Win32::Foundation::HANDLE);
+
+impl Drop for SetupLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Serializes install and uninstall across setup processes in the same Windows session.
+pub fn lock_setup(ed: &Edition) -> Result<SetupLock, String> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let name = HSTRING::from(format!("Local\\BatteryHub.Setup.{}", ed.short));
+    unsafe {
+        let mutex = CreateMutexW(None, true, &name).map_err(|e| e.to_string())?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(mutex);
+            return Err("Another BatteryHub setup operation is in progress".into());
+        }
+        Ok(SetupLock(mutex))
+    }
+}
 pub const STARTUP_APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 /// Parent of the settings key (removed when empty).
 pub const ROOT_KEY: &str = r"Software\BatteryHub";
@@ -197,10 +223,18 @@ pub fn hive_name(h: HKEY) -> &'static str {
 }
 
 pub fn open(hive: HKEY, path: &str, write: bool) -> Option<Key> {
+    open_checked(hive, path, write).ok().flatten()
+}
+
+pub fn open_checked(hive: HKEY, path: &str, write: bool) -> std::io::Result<Option<Key>> {
     let mut k = HKEY::default();
     let sam = if write { KEY_READ | KEY_WRITE } else { KEY_READ };
     let r = unsafe { RegOpenKeyExW(hive, &HSTRING::from(path), None, sam, &mut k) };
-    (r == ERROR_SUCCESS).then_some(Key(k))
+    match r {
+        ERROR_SUCCESS => Ok(Some(Key(k))),
+        windows::Win32::Foundation::ERROR_FILE_NOT_FOUND | windows::Win32::Foundation::ERROR_PATH_NOT_FOUND => Ok(None),
+        _ => Err(std::io::Error::from_raw_os_error(r.0 as i32)),
+    }
 }
 
 pub fn create(hive: HKEY, path: &str) -> Option<Key> {
@@ -210,6 +244,50 @@ pub fn create(hive: HKEY, path: &str) -> Option<Key> {
 }
 
 impl Key {
+    pub fn flush(&self) -> std::io::Result<()> {
+        let status = unsafe { RegFlushKey(self.0) };
+        if status == ERROR_SUCCESS { Ok(()) } else { Err(std::io::Error::from_raw_os_error(status.0 as i32)) }
+    }
+
+    /// Reads a value without changing its registry type or byte representation.
+    pub fn raw_value(&self, name: &str) -> std::io::Result<Option<(u32, Vec<u8>)>> {
+        let name = HSTRING::from(name);
+        unsafe {
+            let mut ty = REG_VALUE_TYPE(0);
+            let mut len = 0u32;
+            let status = RegQueryValueExW(self.0, &name, None, Some(&mut ty), None, Some(&mut len));
+            if status == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if status != ERROR_SUCCESS {
+                return Err(std::io::Error::from_raw_os_error(status.0 as i32));
+            }
+            let mut data = vec![0; len as usize];
+            let status = RegQueryValueExW(self.0, &name, None, Some(&mut ty), Some(data.as_mut_ptr()), Some(&mut len));
+            if status != ERROR_SUCCESS {
+                return Err(std::io::Error::from_raw_os_error(status.0 as i32));
+            }
+            data.truncate(len as usize);
+            Ok(Some((ty.0, data)))
+        }
+    }
+
+    /// Restores a raw value, including absence, from a rollback snapshot.
+    pub fn restore_value(&self, name: &str, value: Option<&(u32, Vec<u8>)>) -> std::io::Result<()> {
+        let name = HSTRING::from(name);
+        let status = unsafe {
+            match value {
+                Some((ty, data)) => RegSetValueExW(self.0, &name, None, REG_VALUE_TYPE(*ty), Some(data)),
+                None => RegDeleteValueW(self.0, &name),
+            }
+        };
+        if status == ERROR_SUCCESS || (value.is_none() && status == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND) {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(status.0 as i32))
+        }
+    }
+
     /// Every value as (name, type, text form of the data). Buffers are sized from the key's
     /// longest name and value, so a large value (e.g. binary data) does not end the listing early.
     pub fn values(&self) -> Vec<(String, u32, String)> {
@@ -503,18 +581,7 @@ pub fn install_file(path: &std::path::Path, data: &[u8], log: &Log, progress: &d
             return Err(format!("the written file is not complete or not correct (SHA-256 {got})"));
         }
         log.ok("Written and verified.");
-        let mut last = String::new();
-        for attempt in 1..=20 {
-            match crate::util::replace_file(&tmp, path) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    last = e.to_string();
-                    log.warn(format!("{} is in use ({e}), retrying ({attempt}/20)...", path.display()));
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-            }
-        }
-        Err(format!("cannot replace {}: {last}", path.display()))
+        replace_install_file(&tmp, path, log)
     })();
     match &result {
         Err(e) => {
@@ -524,6 +591,22 @@ pub fn install_file(path: &std::path::Path, data: &[u8], log: &Log, progress: &d
         Ok(()) => log.ok(format!("Installed {}", path.display())),
     }
     result
+}
+
+/// Commits an already-written setup file while allowing a process time to release the target.
+pub fn replace_install_file(staged: &std::path::Path, path: &std::path::Path, log: &Log) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 1..=20 {
+        match crate::util::replace_file(staged, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = e.to_string();
+                log.warn(format!("{} is in use ({e}), retrying ({attempt}/20)...", path.display()));
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+    Err(format!("cannot replace {}: {last}", path.display()))
 }
 
 /// Compares dotted versions ("1.0.0" < "1.0.1" < "1.1").

@@ -438,3 +438,5 @@ Left and right with battery bars = Kiri dan kanan dengan bilah baterai
 Two lines with battery bars = Dua baris dengan bilah baterai
 Colour by level (green, yellow, red) = Warna sesuai level (hijau, kuning, merah)
 One percentage (the lower one) = Satu persentase (yang lebih rendah)
+Could not change device connections. = Tidak dapat mengubah koneksi perangkat.
+Could not recover device connections. = Tidak dapat memulihkan koneksi perangkat.

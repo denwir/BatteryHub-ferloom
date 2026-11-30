@@ -438,3 +438,5 @@ Left and right with battery bars = 左右分开并带电量条
 Two lines with battery bars = 带电量条的两行
 Colour by level (green, yellow, red) = 按电量着色 (绿、黄、红)
 One percentage (the lower one) = 单个百分比（较低值）
+Could not change device connections. = 无法更改设备连接设置。
+Could not recover device connections. = 无法恢复设备连接设置。

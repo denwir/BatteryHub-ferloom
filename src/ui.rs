@@ -258,9 +258,22 @@ pub fn set_tooltip_theme(tip: HWND, dark: bool) {
 
 // ---- background polling ------------------------------------------------------------------------
 
-/// Runs a device poll on a worker thread and posts a result ticket.
-pub fn poll_async(hwnd: HWND, msg: u32, rescan: bool) {
-    crate::window_results::spawn(hwnd, msg, move || crate::device::poll_devices(rescan));
+pub struct PollSnapshot {
+    pub generation: u64,
+    pub complete: bool,
+    pub devices: Vec<DeviceStatus>,
+}
+
+/// Runs a device poll on a worker thread and posts its partial and final result tickets.
+pub fn poll_async(hwnd: HWND, msg: u32, rescan: bool, generation: u64) {
+    if let Some(target) = crate::window_results::target(hwnd) {
+        std::thread::spawn(move || {
+            let devices = crate::device::poll_devices_with_progress(rescan, |devices| {
+                target.post(msg, PollSnapshot { generation, complete: false, devices: devices.to_vec() });
+            });
+            target.post(msg, PollSnapshot { generation, complete: true, devices });
+        });
+    }
 }
 
 /// Runs a custom battery read on a worker thread and posts a result ticket.

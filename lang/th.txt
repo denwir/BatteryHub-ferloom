@@ -438,3 +438,5 @@ Left and right with battery bars = ซ้ายและขวาพร้อม
 Two lines with battery bars = สองบรรทัดพร้อมแถบแบตเตอรี่
 Colour by level (green, yellow, red) = สีตามระดับ (เขียว, เหลือง, แดง)
 One percentage (the lower one) = เปอร์เซ็นต์เดียว (ค่าที่ต่ำกว่า)
+Could not change device connections. = ไม่สามารถเปลี่ยนการเชื่อมต่ออุปกรณ์ได้
+Could not recover device connections. = ไม่สามารถกู้คืนการเชื่อมต่ออุปกรณ์ได้

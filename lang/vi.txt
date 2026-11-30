@@ -438,3 +438,5 @@ Left and right with battery bars = Trái và phải kèm thanh pin
 Two lines with battery bars = Hai dòng kèm thanh pin
 Colour by level (green, yellow, red) = Màu theo mức pin (xanh lá, vàng, đỏ)
 One percentage (the lower one) = Một phần trăm (mức thấp hơn)
+Could not change device connections. = Không thể thay đổi các kết nối của thiết bị.
+Could not recover device connections. = Không thể khôi phục các kết nối của thiết bị.
