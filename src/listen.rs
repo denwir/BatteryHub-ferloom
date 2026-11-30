@@ -1,7 +1,5 @@
-//! `batteryhub-taskbar.exe --listen VID:PID`: diagnostic for device requests. Lists every HID
-//! collection of the device, records the input reports each one pushes for a while, and asks each
-//! for its input / feature reports 1..8 (reads only, nothing is written to the device). The result
-//! is saved as a text file on the desktop and opened in Notepad, ready to paste into an issue.
+//! `--listen VID:PID` reports HID collection metadata and decoded standard battery levels.
+//! `--listen-full VID:PID` can capture raw reports for protocol work after explicit consent.
 use std::fmt::Write as _;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -27,6 +25,16 @@ fn label(c: &HidColl) -> String {
     format!("if{} {}:{} in/out/feature {}/{}/{}", c.iface, hex4(c.page()), hex4(c.usage()), c.in_len(), c.out_len(), c.feat_len())
 }
 
+fn diagnostic(colls: &[HidColl], read_battery: impl Fn(&HidColl) -> Option<i32>, out: &mut String) {
+    let digitizer = colls.iter().any(|c| c.page() == 0x0D);
+    for c in colls {
+        let _ = writeln!(out, "{}", label(c));
+        if !digitizer && let Some(level) = read_battery(c) {
+            let _ = writeln!(out, "  Standard HID battery: {level}%");
+        }
+    }
+}
+
 fn message(text: &str, flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE) -> bool {
     // On top: started from a terminal, the box can open behind its window and nothing seems to happen (#146).
     let flags = flags | MB_SETFOREGROUND | MB_TOPMOST;
@@ -48,11 +56,19 @@ fn desktop_dir() -> std::path::PathBuf {
 
 /// Builds the report text (no UI).
 pub fn listen(vid: u16, pid: u16, ms: u64) -> String {
+    capture(vid, pid, ms, false)
+}
+
+fn capture(vid: u16, pid: u16, ms: u64, full: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "BatteryHub {} listen {}:{}", crate::install::version_label(), hex4(vid), hex4(pid));
     let colls: Vec<HidColl> = hid::enum_hid().into_iter().filter(|c| c.vid == vid && c.pid == pid).collect();
     if colls.is_empty() {
         let _ = writeln!(out, "No HID collections of this device found. Is the receiver plugged in?");
+        return out;
+    }
+    if !full {
+        diagnostic(&colls, crate::drivers::generic::read_battery, &mut out);
         return out;
     }
     let _ = writeln!(out, "Product string: {}", hid::product_string(&colls[0]));
@@ -130,19 +146,36 @@ pub fn parse_vid_pid(s: &str) -> Option<(u16, u16)> {
 }
 
 /// The `--listen` entry point with its two message boxes.
-pub fn run(arg: Option<&str>) {
+pub fn run(arg: Option<&str>, full: bool) {
     let Some((vid, pid)) = arg.and_then(parse_vid_pid) else {
         message(&tr("Usage: batteryhub-taskbar.exe --listen VID:PID   (e.g. --listen 1D57:FA60)"), MB_OK | MB_ICONINFORMATION);
         return;
     };
+    if full && !message(
+        "Full HID capture may contain keystrokes, other input, or device identifiers. Use only the controls you intend to record. You will review the capture before saving it.",
+        MB_OKCANCEL | MB_ICONINFORMATION,
+    ) {
+        return;
+    }
     let text = trf(
         "BatteryHub will now listen to {device} for {seconds} seconds.\n\nClick OK, then move the mouse / use the device the whole time. With a mouse, also try plugging and unplugging its charging cable.",
         &[("device", &format!("{}:{}", hex4(vid), hex4(pid))), ("seconds", &(LISTEN_MS / 1000).to_string())],
     );
-    if !message(&text, MB_OKCANCEL | MB_ICONINFORMATION) {
+    if full && !message(&text, MB_OKCANCEL | MB_ICONINFORMATION) {
         return;
     }
-    let report = listen(vid, pid, LISTEN_MS);
+    let report = if full { capture(vid, pid, LISTEN_MS, true) } else { listen(vid, pid, 0) };
+    if full {
+        let lines: Vec<_> = report.lines().collect();
+        let pages = lines.len().div_ceil(8);
+        for (index, lines) in lines.chunks(8).enumerate() {
+            let text = format!("Review HID capture ({}/{pages}). Cancel to discard it.\n\n{}", index + 1, lines.join("\n"));
+            if !message(&text, MB_OKCANCEL | MB_ICONINFORMATION) { return; }
+        }
+        if !message("Save this full HID capture to the desktop? Review it again before sharing.", MB_OKCANCEL | MB_ICONINFORMATION) {
+            return;
+        }
+    }
     let path = desktop_dir().join(format!("BatteryHub-listen-{}-{}.txt", hex4(vid), hex4(pid)));
     let report = report.replace('\n', "\r\n");
     if std::fs::write(&path, report).is_ok() {
@@ -154,9 +187,22 @@ pub fn run(arg: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn ids() {
         assert_eq!(super::parse_vid_pid("1d57:FA60"), Some((0x1D57, 0xFA60)));
         assert_eq!(super::parse_vid_pid("1D57"), None);
+    }
+
+    #[test]
+    fn mixed_receiver_diagnostics_emit_metadata_and_decoded_battery_only() {
+        let keyboard = HidColl { path: "private-keyboard-path".into(), usage_page: 1, usage_id: 6, input_len: 8, ..Default::default() };
+        let battery = HidColl { path: "private-battery-path".into(), usage_page: 6, usage_id: 0x20, ..Default::default() };
+        let mut report = String::new();
+        diagnostic(&[keyboard, battery], |c| (c.page() == 6).then_some(75), &mut report);
+        assert!(report.contains("0001:0006"));
+        assert!(report.contains("Standard HID battery: 75%"));
+        assert!(!report.contains("private-") && !report.contains("get input"));
     }
 }

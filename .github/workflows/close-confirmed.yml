@@ -1,6 +1,5 @@
 # Issues waiting for the reporter are labelled "awaiting-confirmation" instead of being closed.
-# - A comment from anyone but the maintainer removes the label at once, and reopens the issue if it
-#   was closed.
+# - A reply from the reporter removes the label and reopens issues closed by this workflow.
 # - 24 hours after the label was added with no such reply, the issue is closed: as "not planned"
 #   when it is also labelled "unsupported" or "duplicate", else as "completed".
 name: Close unanswered issues
@@ -15,11 +14,16 @@ on:
 permissions:
   issues: write
 
+env:
+  LABEL: awaiting-confirmation
+  CLOSED_LABEL: closed-awaiting-confirmation
+
 jobs:
   reply:
     if: >-
       github.event_name == 'issue_comment' &&
       !github.event.issue.pull_request &&
+      github.event.comment.user.login == github.event.issue.user.login &&
       github.event.comment.user.login != github.repository_owner &&
       github.event.comment.user.type != 'Bot'
     runs-on: ubuntu-latest
@@ -29,16 +33,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           N: ${{ github.event.issue.number }}
-          STATE: ${{ github.event.issue.state }}
-          LABELS: ${{ join(github.event.issue.labels.*.name, ',') }}
+          REPORTER: ${{ github.event.comment.user.login }}
+        shell: bash
         run: |
-          if [[ ",$LABELS," == *",awaiting-confirmation,"* ]]; then
-            gh issue edit "$N" --repo "$REPO" --remove-label awaiting-confirmation
-            echo "#$N: label removed"
+          issue=$(gh api "repos/$REPO/issues/$N")
+          if ! jq -e --arg reporter "$REPORTER" --arg label "$LABEL" \
+              '.user.login == $reporter and any(.labels[]; .name == $label)' <<< "$issue" >/dev/null; then
+            exit 0
           fi
-          if [ "$STATE" = "closed" ]; then
+          if jq -e --arg label "$CLOSED_LABEL" \
+              '.state == "closed" and .closed_by.login == "github-actions[bot]" and any(.labels[]; .name == $label)' \
+              <<< "$issue" >/dev/null; then
             gh issue reopen "$N" --repo "$REPO"
             echo "#$N: reopened"
+          elif ! jq -e '.state == "open"' <<< "$issue" >/dev/null; then
+            exit 0
+          fi
+          gh issue edit "$N" --repo "$REPO" --remove-label "$LABEL"
+          if jq -e --arg label "$CLOSED_LABEL" 'any(.labels[]; .name == $label)' <<< "$issue" >/dev/null; then
+            gh issue edit "$N" --repo "$REPO" --remove-label "$CLOSED_LABEL"
           fi
 
   close:
@@ -49,18 +62,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          LABEL: awaiting-confirmation
           OWNER: ${{ github.repository_owner }}
         shell: bash
         run: |
           now=$(date -u +%s)
           for n in $(gh issue list --repo "$REPO" --label "$LABEL" --state open --limit 500 --json number -q '.[].number'); do
+            issue=$(gh api "repos/$REPO/issues/$n")
+            reporter=$(jq -r '.user.login' <<< "$issue")
             # --paginate runs the filter per page, so take the last line / count lines.
             labelled=$(gh api "repos/$REPO/issues/$n/events" --paginate \
               -q ".[] | select(.event == \"labeled\" and .label.name == \"$LABEL\") | .created_at" | tail -n 1)
             [ -z "$labelled" ] && continue
             if ! replies=$(gh api "repos/$REPO/issues/$n/comments" --paginate \
-              -q ".[] | select(.created_at > \"$labelled\" and .user.login != \"$OWNER\" and .user.type != \"Bot\") | .id" | wc -l); then
+              -q ".[] | select(.created_at > \"$labelled\" and .user.login == \"$reporter\" and .user.login != \"$OWNER\" and .user.type != \"Bot\") | .id" | wc -l); then
               echo "#$n: could not read comments, keeping open" >&2
               continue
             fi
@@ -75,8 +89,15 @@ jobs:
               if gh issue view "$n" --repo "$REPO" --json labels -q '.labels[].name' | grep -qx 'unsupported\|duplicate'; then
                 reason="not planned"
               fi
+              gh label create "$CLOSED_LABEL" --repo "$REPO" --color 6e7781 --description "Closed by the confirmation workflow" --force
+              gh issue edit "$n" --repo "$REPO" --add-label "$CLOSED_LABEL"
+              if ! gh api "repos/$REPO/issues/$n" | jq -e --arg label "$LABEL" \
+                  '.state == "open" and any(.labels[]; .name == $label)' >/dev/null; then
+                gh issue edit "$n" --repo "$REPO" --remove-label "$CLOSED_LABEL"
+                continue
+              fi
               gh issue close "$n" --repo "$REPO" --reason "$reason" \
-                --comment "Closing automatically: no reply within 24 hours. If something still doesn't work, just comment here and it reopens."
+                --comment "Closing automatically after 24 hours without a reply. The reporter can reply here to reopen."
               echo "#$n: closed ($reason)"
             fi
           done

@@ -512,7 +512,7 @@ Device not shown? Use *Request support for a device...* in the right-click menu 
 
 ## Unsupported devices
 
-Devices that were requested but cannot be supported for now, and why. Most of them can still show their battery over **Bluetooth**, if the device has it: whenever Windows shows the level in *Settings → Bluetooth & devices*, BatteryHub shows it too. If you know how one of these reports its battery (a capture, a project that reads it), please comment on its issue; `batteryhub-taskbar.exe --listen VID:PID` records what a receiver sends without sending anything to it.
+Devices that were requested but cannot be supported for now, and why. Most of them can still show their battery over **Bluetooth**, if the device has it: whenever Windows shows the level in *Settings → Bluetooth & devices*, BatteryHub shows it too. For device requests, `batteryhub-taskbar.exe --listen VID:PID` lists HID collection metadata and any decoded standard battery readings. Use `--listen-full VID:PID` only when troubleshooting the raw protocol. It can capture input or identifiers and shows the report before you decide whether to save it. Review the file before sharing it.
 
 **Think one of these is supported after all?** If you know how it reports its battery, or you have it working, please [open a pull request](../../pulls) with the driver (and a note on how it was checked on real hardware), or comment on the device's issue.
 

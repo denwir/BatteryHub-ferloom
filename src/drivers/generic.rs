@@ -20,7 +20,7 @@ fn is_battery_usage(page: u16, usage: u16) -> bool {
     (page == 0x06 && usage == 0x20) || (page == 0x85 && usage == 0x65)
 }
 
-fn read_battery(c: &HidColl) -> Option<i32> {
+pub(crate) fn read_battery(c: &HidColl) -> Option<i32> {
     unsafe {
         let h = CreateFileW(&HSTRING::from(c.path.as_str()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None)
             .ok()?;

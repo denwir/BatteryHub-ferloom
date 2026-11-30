@@ -9738,8 +9738,8 @@ fn main() {
             batteryhub::rename::run_standalone(&args[i + 1..]);
             return;
         }
-        if let Some(i) = args.iter().position(|a| a == "--listen") {
-            batteryhub::listen::run(args.get(i + 1).map(|s| s.as_str()));
+        if let Some(i) = args.iter().position(|a| matches!(a.as_str(), "--listen" | "--listen-full")) {
+            batteryhub::listen::run(args.get(i + 1).map(|s| s.as_str()), args[i] == "--listen-full");
             return;
         }
         // One instance only (diagnostic runs with BH_DEBUG may start a second one for testing).
