@@ -425,15 +425,24 @@ const NEVER_TOUCH: [(u16, u16); 1] = [drivers::logitech_g435::ACB_PRODUCT];
 fn quick_poll_context(
     ids: &[(u16, u16)],
     colls: Vec<HidColl>,
+    ignored: &[(u16, u16)],
     poll_acb: impl FnOnce(&mut PollContext),
 ) -> PollContext {
-    let colls = colls.into_iter().filter(|c| ids.contains(&(c.vid, c.pid)) && !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
+    let colls = poll_collections(colls, ignored, |id| ids.contains(&id));
     let mut ctx = PollContext { colls, ..Default::default() };
     // The owner reads the protected dongle directly, even if the shared list is empty.
-    if ids.contains(&drivers::logitech_g435::ACB_PRODUCT) {
+    let acb = drivers::logitech_g435::ACB_PRODUCT;
+    if ids.contains(&acb) && !ignored.contains(&acb) {
         poll_acb(&mut ctx);
     }
     ctx
+}
+
+fn poll_collections(colls: Vec<HidColl>, ignored: &[(u16, u16)], wanted: impl Fn((u16, u16)) -> bool) -> Vec<HidColl> {
+    colls.into_iter().filter(|c| {
+        let id = (c.vid, c.pid);
+        wanted(id) && !ignored.contains(&id) && !NEVER_TOUCH.contains(&id)
+    }).collect()
 }
 
 fn hid_collections(rescan: bool) -> Vec<HidColl> {
@@ -474,7 +483,7 @@ pub fn is_ignored(vid: u16, pid: u16) -> bool {
 /// behind a plugged-in receiver was switched on or woke up, which Windows does not report.
 /// Bluetooth, BLE and XInput are not touched.
 pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
-    let mut ctx = quick_poll_context(ids, hid_collections(false), drivers::logitech_g435::poll_acb);
+    let mut ctx = quick_poll_context(ids, hid_collections(false), &ignored_devices(), drivers::logitech_g435::poll_acb);
     if ctx.colls.is_empty() {
         return ctx.out;
     }
@@ -714,12 +723,7 @@ fn in_mta(f: impl FnOnce() -> Vec<DeviceStatus>) -> Vec<DeviceStatus> {
 }
 
 fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
-    let colls: Vec<HidColl> = colls.into_iter().filter(|c| !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
-    let mut ctx = PollContext { colls, ..Default::default() };
-    let ignored = ignored_devices();
-    if !ignored.is_empty() {
-        ctx.colls.retain(|c| !ignored.contains(&(c.vid, c.pid)));
-    }
+    let mut ctx = PollContext { colls: poll_collections(colls, &ignored_devices(), |_| true), ..Default::default() };
     // Vendor drivers first, generic fallbacks last (same order as the original chain).
     drivers::razer_blackshark_ps::poll(&mut ctx);
     drivers::sony_pulse3d::poll(&mut ctx);
@@ -962,7 +966,7 @@ mod missing_tests {
         let other = (0x046D, 0x0ADF);
         let collections = [acb, other].map(|(vid, pid)| HidColl { vid, pid, ..Default::default() }).to_vec();
         for ids in [vec![acb], vec![other, acb]] {
-            let ctx = quick_poll_context(&ids, collections.clone(), |ctx| {
+            let ctx = quick_poll_context(&ids, collections.clone(), &[], |ctx| {
                 assert!(ctx.find(acb.0, acb.1, |_| true).is_empty());
                 ctx.add(DeviceStatus { hw: Some(acb), percent: 70, ..Default::default() }, acb.0, acb.1);
             });
@@ -970,7 +974,9 @@ mod missing_tests {
             assert_eq!(ctx.out.len(), 1);
             assert_eq!(ctx.out[0].percent, 70);
         }
-        let ctx = quick_poll_context(&[other], collections, |_| panic!("protected product was not requested"));
+        let ignored = quick_poll_context(&[acb, other], collections.clone(), &[acb, other], |_| panic!("protected product was ignored"));
+        assert!(ignored.colls.is_empty() && ignored.out.is_empty());
+        let ctx = quick_poll_context(&[other], collections, &[], |_| panic!("protected product was not requested"));
         assert_eq!(ctx.colls.len(), 1);
         assert!(ctx.out.is_empty());
     }

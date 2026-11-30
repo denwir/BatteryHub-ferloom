@@ -75,6 +75,10 @@ fn is_duplicate(candidate: &DeviceStatus, existing: &[DeviceStatus]) -> bool {
     existing.iter().any(|o| o.key == candidate.key || (o.connected && !o.key.starts_with("bt:") && o.name == candidate.name))
 }
 
+fn unique_phone_card<T>(names: &BTreeMap<&str, usize>, name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    (names.get(name) == Some(&1)).then(|| read(name)).flatten()
+}
+
 fn apply_fast_pair(s: &mut DeviceStatus, b: &ble::FastPairBattery) {
     let (mut dis, mut chg) = (-1, -1);
     for (p, c) in [(b.left, b.left_chg), (b.right, b.right_chg)] {
@@ -257,13 +261,20 @@ pub fn poll(ctx: &mut PollContext) {
     // read first, also when Windows has a level: Windows keeps the level a phone sent over HFP until
     // it sends another, which can stay old for a long time (e.g. at 15 % while it charges at 30 %).
     // Windows' level stays the fallback. Connected phones only, read once per poll.
+    let mut phones = Vec::new();
+    let mut names = BTreeMap::new();
     for (cid, name) in &container_name {
-        if reported.contains(cid) || !container_conn.get(cid).copied().unwrap_or(false) {
+        if !container_conn.get(cid).copied().unwrap_or(false) {
             continue;
         }
         let phone = container_cod.get(cid).is_some_and(|&c| kind_from_class_of_device(c) == DeviceKind::Phone)
             || container_cat.get(cid).is_some_and(|c| kind_from_category(c) == DeviceKind::Phone);
         if !phone {
+            continue;
+        }
+        phones.push(cid);
+        *names.entry(name.as_str()).or_insert(0usize) += 1;
+        if reported.contains(cid) {
             continue;
         }
         let Some(&addr) = container_le.get(cid).or_else(|| container_addr.get(cid)) else { continue };
@@ -275,7 +286,7 @@ pub fn poll(ctx: &mut PollContext) {
 
     let (mut watching, mut waited) = (false, false);
     // A speaker without a battery property still gets an entry (with an unknown level).
-    let cids: BTreeSet<&String> = battery.keys().chain(speakers.iter()).collect();
+    let cids: BTreeSet<&String> = battery.keys().chain(speakers.iter()).chain(phones).collect();
     for cid in cids {
         if reported.contains(cid) {
             continue;
@@ -336,9 +347,11 @@ pub fn poll(ctx: &mut PollContext) {
                 apply_fast_pair(&mut s, &b);
             }
         }
-        if s.kind == DeviceKind::Phone
-            && let Some(reading) = phone_link::reading(&s.name)
-        {
+        let link = if s.kind == DeviceKind::Phone { unique_phone_card(&names, &s.name, phone_link::reading) } else { None };
+        if found.is_none() && !speakers.contains(cid) && link.is_none() {
+            continue;
+        }
+        if let Some(reading) = link {
             s.percent = reading.percent;
             // Phone Link exposes the cache file's write time, not the phone's measurement time.
             s.measured_at = None;
@@ -353,6 +366,12 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_card_can_supply_a_level_for_one_phone_without_a_bluetooth_reading() {
+        assert_eq!(unique_phone_card(&BTreeMap::from([("Phone", 1)]), "Phone", |_| Some(80)), Some(80));
+        assert_eq!(unique_phone_card(&BTreeMap::from([("Phone", 2)]), "Phone", |_| panic!("ambiguous device")), None::<u8>);
+    }
 
     #[test]
     fn only_a_connected_row_of_the_same_name_hides_the_bluetooth_one() {
