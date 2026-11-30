@@ -283,8 +283,35 @@ pub fn notify_history_changed() {
     }
 }
 
-/// Sends the current statuses (status, reported name) to every open dashboard.
-pub fn send_statuses(from: HWND, list: &[(DeviceStatus, String)]) {
+type StatusSnapshot = (usize, Vec<(DeviceStatus, String)>);
+
+struct StatusDelivery {
+    running: bool,
+    latest: Option<StatusSnapshot>,
+}
+
+static STATUS_DELIVERY: std::sync::Mutex<StatusDelivery> = std::sync::Mutex::new(StatusDelivery { running: false, latest: None });
+
+/// Queues the latest snapshot without waiting for another process's windows.
+pub fn send_statuses(from: HWND, list: Vec<(DeviceStatus, String)>) {
+    let mut delivery = STATUS_DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
+    delivery.latest = Some((from.0 as usize, list));
+    if delivery.running { return; }
+    delivery.running = true;
+    std::thread::spawn(|| loop {
+        let snapshot = {
+            let mut delivery = STATUS_DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(snapshot) = delivery.latest.take() else {
+                delivery.running = false;
+                return;
+            };
+            snapshot
+        };
+        deliver_statuses(snapshot);
+    });
+}
+
+fn deliver_statuses((from, list): StatusSnapshot) {
     let all = dashboards();
     if all.is_empty() {
         return;
@@ -295,7 +322,7 @@ pub fn send_statuses(from: HWND, list: &[(DeviceStatus, String)]) {
     for h in all {
         unsafe {
             // A dashboard that hangs must not stall the taskbar: time out after 200 ms.
-            let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(from.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 200, None);
+            let _ = SendMessageTimeoutW(h, WM_COPYDATA, WPARAM(from), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 200, None);
         }
     }
 }
