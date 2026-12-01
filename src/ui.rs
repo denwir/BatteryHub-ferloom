@@ -263,6 +263,10 @@ pub fn poll_async(hwnd: HWND, msg: u32, rescan: bool) {
     crate::window_results::spawn(hwnd, msg, move || crate::device::poll_devices(rescan));
 }
 
+pub fn poll_taskbar_async(hwnd: HWND, msg: u32, rescan: bool, refresh_keyboards: bool) {
+    crate::window_results::spawn(hwnd, msg, move || crate::device::poll_taskbar_devices(rescan, refresh_keyboards));
+}
+
 /// Runs a custom battery read on a worker thread and posts a result ticket.
 pub fn run_async(hwnd: HWND, msg: u32, read: impl FnOnce() -> Vec<DeviceStatus> + Send + 'static) {
     crate::window_results::spawn(hwnd, msg, read);

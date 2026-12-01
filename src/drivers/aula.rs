@@ -51,6 +51,12 @@ const BACKOFF_AFTER: Duration = Duration::from_secs(5 * 60);
 const FIRST_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
 const ASLEEP_QUERY_EVERY: Duration = Duration::from_secs(60);
+pub const INPUT_QUERY_WINDOW: Duration = Duration::from_millis(250);
+const INPUT_REPLY_MS: u64 = 500;
+
+pub fn is_receiver(vid: u16, pid: u16) -> bool {
+    RECEIVERS.contains(&(vid, pid))
+}
 
 fn sum(b: &[u8]) -> u8 {
     b.iter().fold(0u8, |a, &x| a.wrapping_add(x))
@@ -98,6 +104,18 @@ pub fn decode(r: &[u8]) -> Option<(i32, bool)> {
     Some((level as i32, r[6] >> 4 == 1))
 }
 
+/// Unsolicited link state from the BY receiver. A sleeping or switched-off keyboard loses its link.
+pub fn decode_link(r: &[u8]) -> Option<bool> {
+    if r.len() != LEN || !r.starts_with(&[REPORT, 0x0A, 1, 0, 4, 2]) || r[LEN - 1] != sum(&r[..LEN - 1]) {
+        return None;
+    }
+    match r[6] {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
 fn query(d: &HidDev) -> Option<(i32, bool)> {
     let end = Deadline::in_ms(DEADLINE_MS);
     let mut sent = 0u8;
@@ -137,6 +155,7 @@ struct State {
     first_miss: Option<Instant>,
     next_try: Option<Instant>,
     identity: Option<Identity>,
+    last: Option<(String, DeviceStatus)>,
 }
 
 struct Identity {
@@ -146,6 +165,7 @@ struct Identity {
 }
 
 static STATE: Mutex<Option<HashMap<(u16, u16), State>>> = Mutex::new(None);
+static READ: Mutex<()> = Mutex::new(());
 
 fn with<R>(id: (u16, u16), f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -156,7 +176,7 @@ fn is_by_collection(c: &HidColl) -> bool {
     matches!(c.page(), 0xFF02 | 0xFF04) && c.usage() == 0x0002 && c.out_len() as usize >= LEN && c.in_len() as usize >= LEN
 }
 
-fn receiver_model(c: &HidColl, d: &HidDev, product: &str) -> Option<[u8; 6]> {
+fn receiver_model(c: &HidColl, d: &HidDev, product: &str, input_at: Option<Instant>) -> Option<[u8; 6]> {
     let id = (c.vid, c.pid);
     if !MODELS.iter().any(|m| m.0 == id && product.trim().eq_ignore_ascii_case(m.1))
         || (c.iface, c.page(), c.in_len() as usize, c.out_len() as usize) != (1, 0xFF02, LEN, LEN)
@@ -165,6 +185,9 @@ fn receiver_model(c: &HidColl, d: &HidDev, product: &str) -> Option<[u8; 6]> {
     }
     let now = Instant::now();
     let identify = with(id, |s| {
+        if input_at.is_some_and(|at| at.elapsed() >= INPUT_QUERY_WINDOW) {
+            return false;
+        }
         if s.identity.as_ref().is_some_and(|i| i.path == c.path && (i.model.is_some() || now < i.retry_at)) {
             return false;
         }
@@ -207,7 +230,12 @@ fn shown_level(level: i32, charging: bool, before: Option<(i32, u64)>) -> (i32, 
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    for (vid, pid) in RECEIVERS {
+    poll_selected(ctx, &RECEIVERS);
+}
+
+pub(crate) fn poll_selected(ctx: &mut PollContext, ids: &[(u16, u16)]) {
+    let _read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    for (vid, pid) in RECEIVERS.into_iter().filter(|id| ids.contains(id)) {
         let colls = ctx.find(vid, pid, is_by_collection);
         if !ctx.colls.iter().any(|c| c.vid == vid && c.pid == pid) {
             with((vid, pid), |s| *s = State::default()); // unplugged: start over
@@ -242,37 +270,163 @@ pub fn poll(ctx: &mut PollContext) {
             // Not listed: a keyboard that answered before is shown asleep by the app.
             continue;
         };
-        with((vid, pid), |s| {
-            *s = State { answered: true, identity: s.identity.take(), before: s.before, ..Default::default() };
-        });
-        let product = hid::product_string(c);
-        let model = receiver_model(c, &d, &product);
-        let (percent, measured_at) = with((vid, pid), |s| {
-            let shown = shown_level(level, charging, s.before);
-            if !charging || level == 100 {
-                s.before = Some((level, crate::history::now_secs()));
+        ctx.add(reading(c, &d, level, charging, None), vid, pid);
+    }
+}
+
+/// Include the last confirmed reading in a background snapshot without opening the receiver.
+pub(crate) fn poll_cached(ctx: &mut PollContext) {
+    for (vid, pid) in RECEIVERS {
+        let colls = ctx.find(vid, pid, is_by_collection);
+        if colls.is_empty() {
+            with((vid, pid), |s| *s = State::default());
+        } else if !ctx.is_claimed(vid, pid) {
+            let last = with((vid, pid), |s| {
+                s.last.as_ref().filter(|(path, _)| colls.iter().any(|c| &c.path == path)).map(|(_, s)| s.clone())
+            });
+            ctx.claim(vid, pid);
+            if let Some(s) = last {
+                ctx.add(DeviceStatus { cached: true, ..s }, vid, pid);
             }
-            shown
+        }
+    }
+}
+
+/// Apply a notification only to the receiver collection that supplied the cached battery reading.
+pub fn link_changed(id: (u16, u16), path: &str, awake: bool) -> Option<DeviceStatus> {
+    with(id, |s| {
+        let (last_path, last) = s.last.as_mut()?;
+        let asleep = !awake;
+        if !last_path.eq_ignore_ascii_case(path) || last.asleep == asleep {
+            return None;
+        }
+        last.asleep = asleep;
+        Some(DeviceStatus { cached: true, ..last.clone() })
+    })
+}
+
+/// A link notification may have arrived while a poll result was waiting on the UI thread.
+pub fn sync_link_state(status: &mut DeviceStatus) {
+    if status.key.starts_with("aula:") && let Some(id) = status.hw {
+        with(id, |s| {
+            if let Some((_, last)) = &s.last {
+                status.asleep = last.asleep;
+            }
         });
-        let s = DeviceStatus {
+    }
+}
+
+/// Read only the receiver that produced this keyboard input, while that input is still recent.
+pub fn poll_on_input(vid: u16, pid: u16, keyboard_path: &str, input_at: Instant) -> Option<DeviceStatus> {
+    if !is_receiver(vid, pid) || input_at.elapsed() >= INPUT_QUERY_WINDOW || crate::device::is_ignored(vid, pid) {
+        return None;
+    }
+    let _read = READ.try_lock().ok()?;
+    let container = super::sdi::container_of_interface(keyboard_path).filter(|id| id != "{00000000-0000-0000-0000-000000000000}")?;
+    let coll = crate::device::colls_of(vid, pid).into_iter().find(|c| {
+        is_by_collection(c) && super::sdi::container_of_interface(&c.path).as_ref() == Some(&container)
+    })?;
+    let d = HidDev::open(&coll)?;
+    if input_at.elapsed() >= INPUT_QUERY_WINDOW {
+        return None;
+    }
+    // Send a single battery request. A missed reply can only be retried after another input event.
+    let (level, charging) = d.ask(&request(0), INPUT_REPLY_MS, decode)?;
+    Some(reading(&coll, &d, level, charging, Some(input_at)))
+}
+
+fn reading(c: &HidColl, d: &HidDev, level: i32, charging: bool, input_at: Option<Instant>) -> DeviceStatus {
+    let (vid, pid) = (c.vid, c.pid);
+    let id = (vid, pid);
+    let product = hid::product_string(c);
+    let model = receiver_model(c, d, &product, input_at);
+    let now = crate::history::now_secs();
+    with(id, |state| {
+        let before = state.last.as_ref().filter(|(path, _)| path == &c.path).and(state.before);
+        let (percent, measured_at) = shown_level(level, charging, before);
+        let status = DeviceStatus {
             key: format!("aula:{}:{}", hex4(vid), hex4(pid)),
-            name: name(&product, (vid, pid), model),
+            name: name(&product, id, model),
             kind: DeviceKind::Keyboard,
             via: "2.4 GHz receiver".into(),
             percent,
-            measured_at,
+            measured_at: measured_at.or_else(|| (percent >= 0).then_some(now)),
             charging,
-            hw: Some((vid, pid)),
+            vid,
+            hw: Some(id),
             grace_sec: 1800,
             ..Default::default()
         };
-        ctx.add(s, vid, pid);
-    }
+        *state = State {
+            answered: true,
+            before: if !charging || level == 100 { Some((level, now)) } else { before },
+            identity: state.identity.take(),
+            last: Some((c.path.clone(), status.clone())),
+            ..Default::default()
+        };
+        status
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_poll_reuses_only_the_matching_receiver_reading() {
+        let (vid, pid) = RECEIVERS[0];
+        let collection = HidColl {
+            path: "original receiver".into(),
+            vid,
+            pid,
+            usage_page: 0xff02,
+            usage_id: 2,
+            input_len: LEN as u16,
+            output_len: LEN as u16,
+            ..Default::default()
+        };
+        with((vid, pid), |s| {
+            s.last = Some((collection.path.clone(), DeviceStatus {
+                key: "aula:test".into(), hw: Some((vid, pid)), percent: 60, measured_at: Some(42), ..Default::default()
+            }));
+        });
+
+        let mut ctx = PollContext { colls: vec![collection.clone()], ..Default::default() };
+        poll_cached(&mut ctx);
+        assert!(ctx.is_claimed(vid, pid));
+        assert!(ctx.out[0].cached);
+        assert_eq!(ctx.out[0].measured_at, Some(42));
+        assert!(link_changed((vid, pid), "other receiver", false).is_none());
+        let sleeping = link_changed((vid, pid), "ORIGINAL RECEIVER", false).unwrap();
+        assert!(sleeping.asleep && sleeping.cached && sleeping.connected);
+        assert_eq!(sleeping.percent, 60);
+        assert_eq!(sleeping.measured_at, Some(42));
+        assert!(link_changed((vid, pid), &collection.path, false).is_none());
+        sync_link_state(&mut ctx.out[0]);
+        assert!(ctx.out[0].asleep);
+        assert!(!link_changed((vid, pid), &collection.path, true).unwrap().asleep);
+
+        let replacement = HidColl { path: "replacement receiver".into(), ..collection };
+        let mut ctx = PollContext { colls: vec![replacement], ..Default::default() };
+        poll_cached(&mut ctx);
+        assert!(ctx.is_claimed(vid, pid));
+        assert!(ctx.out.is_empty());
+        poll_cached(&mut PollContext::default());
+        assert!(with((vid, pid), |s| s.last.is_none()));
+    }
+
+    #[test]
+    fn g75_pro_v2_link_notifications() {
+        let mut report = [0x13, 0x0A, 1, 0, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x24];
+        assert_eq!(decode_link(&report), Some(false));
+        report[6] = 1;
+        assert_eq!(decode_link(&report), None); // old checksum
+        report[19] = 0x25;
+        assert_eq!(decode_link(&report), Some(true));
+        report[5] = 5; // battery notification, not link state
+        report[19] = 0x28;
+        assert_eq!(decode_link(&report), None);
+    }
 
     #[test]
     fn level_while_charging() {

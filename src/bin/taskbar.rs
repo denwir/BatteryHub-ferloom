@@ -7,6 +7,8 @@
 
 #[path = "taskbar/tray_space.rs"]
 mod tray_space;
+#[path = "taskbar/keyboard_input.rs"]
+mod keyboard_input;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -59,6 +61,7 @@ const REGROW_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Opens the menu a notification-area icon asked for (see WM_TRAY).
 const WM_TRAY_MENU: u32 = WM_APP + 32;
+const WM_KEYBOARD_BATTERY: u32 = WM_APP + 34;
 const WM_SYS_DONE: u32 = WM_APP + 30;
 /// A widget changed between its own style and rings for lack of room: draw it again.
 const WM_RESQUEEZE: u32 = WM_APP + 31;
@@ -626,6 +629,10 @@ struct App {
     bt_sig: u64,
     /// A device change arrived while a read was running: read again as soon as it finishes.
     pending_change: bool,
+    keyboard_input: keyboard_input::KeyboardInput,
+    keyboard_interval_ms: u64,
+    keyboard_refresh: bool,
+    keyboard_pending: BTreeMap<keyboard_input::Receiver, DeviceStatus>,
     /// Receivers / cables (vid, pid) whose device reported "off" in the last read.
     offline_hw: HashSet<(u16, u16)>,
     /// Light taskbar theme and the optional extra gap (TaskbarOffset), read once and again only
@@ -4866,7 +4873,7 @@ impl App {
         let now = batteryhub::history::now_secs();
         let gap = batteryhub::history::gap_limit(refresh_minutes());
         for s in fresh {
-            if s.connected && !s.asleep && s.percent >= 0 && !s.key.starts_with("demo:") && !settings::battery_only(SETTINGS_KEY, &s.key) {
+            if s.connected && !s.asleep && !s.cached && s.percent >= 0 && !s.key.starts_with("demo:") && !settings::battery_only(SETTINGS_KEY, &s.key) {
                 self.history.record(&s.key, now, s.percent, s.charging, s.is_full(), gap);
                 if let Some(b) = s.buds {
                     for (side, level, charging) in [("L", b.left, b.left_charging), ("R", b.right, b.right_charging)] {
@@ -5974,7 +5981,7 @@ impl App {
         if self.polling {
             // A read (full or quick) is running: if this one is for a device change, do it right
             // after, instead of losing it.
-            if self.devchange || self.forget {
+            if self.devchange || self.forget || self.keyboard_refresh {
                 self.pending_change = true;
             }
             return;
@@ -5986,7 +5993,68 @@ impl App {
         let rescan = !self.scanned || self.devchange || self.forget;
         self.scanned = true;
         dbg_log(&format!("poll started (device change: {}, rescan: {rescan}, interval: {} min)", self.devchange, refresh_minutes()));
-        ui::poll_async(self.main, WM_POLL_DONE, rescan);
+        let refresh_keyboards = std::mem::take(&mut self.keyboard_refresh);
+        ui::poll_taskbar_async(self.main, WM_POLL_DONE, rescan, refresh_keyboards);
+    }
+
+    fn merge_pending_keyboard_readings(&mut self) {
+        let keyboard = std::mem::take(&mut self.keyboard_pending).into_values().filter(batteryhub::device::hid_device_present).collect();
+        self.merge_keyboard_readings(keyboard);
+    }
+
+    fn on_keyboard_input(&mut self, lp: LPARAM) {
+        if self.alerts_suspended {
+            return;
+        }
+        let interval = std::time::Duration::from_millis(self.keyboard_interval_ms);
+        let Some(event) = self.keyboard_input.input(lp, interval) else { return };
+        let (source, at) = match event {
+            keyboard_input::Event::Activity(source, at) => (source, at),
+            keyboard_input::Event::Link(source, awake) => {
+                if let Some(status) = batteryhub::drivers::aula::link_changed(source.receiver, &source.path, awake) {
+                    if !awake {
+                        self.keyboard_input.allow_read_after_sleep(source.receiver);
+                    }
+                    let (vid, pid) = source.receiver;
+                    dbg_log(&format!("keyboard link {vid:04X}:{pid:04X} awake={awake}"));
+                    self.merge_keyboard_readings(vec![status]);
+                }
+                return;
+            }
+        };
+        batteryhub::window_results::spawn(self.main, WM_KEYBOARD_BATTERY, move || {
+            let (vid, pid) = source.receiver;
+            let reading = batteryhub::drivers::aula::poll_on_input(vid, pid, &source.path, at);
+            (source.receiver, at, reading)
+        });
+    }
+
+    fn keyboard_read_done(&mut self, id: keyboard_input::Receiver, at: Instant, reading: Option<DeviceStatus>) {
+        if !self.keyboard_input.complete(id, at, reading.is_some()) {
+            return;
+        }
+        let (vid, pid) = id;
+        dbg_log(&format!("keyboard activity read {vid:04X}:{pid:04X} at {}: {:?}", batteryhub::history::now_secs(), reading.as_ref().map(|s| s.percent)));
+        if let Some(s) = reading {
+            if self.polling {
+                self.keyboard_pending.insert(id, s);
+            } else {
+                self.merge_keyboard_readings(vec![s]);
+            }
+        }
+    }
+
+    fn merge_keyboard_readings(&mut self, mut readings: Vec<DeviceStatus>) {
+        if readings.is_empty() {
+            return;
+        }
+        readings.iter_mut().for_each(batteryhub::drivers::aula::sync_link_state);
+        self.canonicalize(&mut readings);
+        self.keep_other_connections(&mut readings);
+        let prior = self.poll_alerts_valid;
+        self.poll_alerts_valid = !self.alerts_suspended;
+        self.merge(readings);
+        self.poll_alerts_valid = prior;
     }
 
     /// Hardware whose state can change without a Windows device notification.
@@ -6000,6 +6068,7 @@ impl App {
                 || batteryhub::drivers::mchose_modern::is_receiver(hw.0, hw.1))
                 .then_some(hw)
         }));
+        ids.retain(|&(vid, pid)| !batteryhub::drivers::aula::is_receiver(vid, pid));
         ids
     }
 
@@ -6044,7 +6113,7 @@ impl App {
         }
         // Prefer a live reading with a level, then power, over an asleep / unknown one.
         let rank = |s: &DeviceStatus| -> (u8, u8) {
-            let live = if s.connected && !s.asleep && s.percent >= 0 { 2 } else if s.connected { 1 } else { 0 };
+            let live = if s.connected && !s.asleep && s.percent >= 0 { if s.cached { 2 } else { 3 } } else if s.connected { 1 } else { 0 };
             (live, u8::from(s.charging || s.full))
         };
         let mut best: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -6086,7 +6155,7 @@ impl App {
                 lost |= !s.connected;
                 return true;
             }
-            s.connected && !s.asleep && s.percent >= 0
+            s.connected && !s.asleep && !s.cached && s.percent >= 0
         });
         self.pending_change |= lost;
     }
@@ -6124,6 +6193,7 @@ impl App {
             self.offline_hw.remove(id);
         }
         self.merge(fresh);
+        self.merge_pending_keyboard_readings();
         if std::mem::take(&mut self.pending_change) {
             self.devchange = true;
             self.start_poll();
@@ -6167,7 +6237,7 @@ impl App {
             if self.ring || self.views.values().any(|v| v.lay.as_ref().is_some_and(|l| l.look.ring)) {
                 self.track_ring_power(&s, now);
             }
-            if check_alerts {
+            if check_alerts && !s.cached {
                 let prefs = settings::battery_alerts(SETTINGS_KEY, &s.key);
                 if self.low_battery.check(&s, prefs) && !self.low_queue.contains(&s.key) {
                     self.low_queue.push_back(s.key.clone());
@@ -6712,6 +6782,10 @@ impl App {
     }
 
     fn on_result(&mut self, mut fresh: Vec<DeviceStatus>) {
+        fresh.iter_mut().for_each(batteryhub::drivers::aula::sync_link_state);
+        for id in fresh.iter().filter(|s| !s.cached).filter_map(|s| s.hw) {
+            self.keyboard_pending.remove(&id);
+        }
         apply_legacy_receiver_keys(&mut fresh);
         fresh.extend(demo_devices());
         self.infer_charging(&mut fresh);
@@ -6757,6 +6831,7 @@ impl App {
         self.merge(fresh);
         let live: HashSet<String> = self.devices.keys().cloned().collect();
         self.ring_charge.retain(|k, _| live.contains(k));
+        self.merge_pending_keyboard_readings();
         if std::mem::take(&mut self.pending_change) {
             self.devchange = true;
             self.start_poll();
@@ -8140,7 +8215,10 @@ unsafe fn show_menu(from: Option<HWND>) {
                     let _ = DestroyWindow(main);
                 }
                 ID_REFRESH_DEVICES => {
-                    with_app(|a| a.manual_refresh(true));
+                    with_app(|a| {
+                        a.keyboard_refresh = true;
+                        a.manual_refresh(true);
+                    });
                 }
                 ID_DASHBOARD => {
                     if let Some((first, _)) = with_app(|a| a.dashboard_devices().into_iter().next()).flatten() {
@@ -8148,7 +8226,10 @@ unsafe fn show_menu(from: Option<HWND>) {
                     }
                 }
                 ID_REFRESH_LEVELS => {
-                    with_app(|a| a.manual_refresh(false));
+                    with_app(|a| {
+                        a.keyboard_refresh = true;
+                        a.manual_refresh(false);
+                    });
                 }
                 ID_CHECK_UPDATES => check_for_updates(main, false),
                 ID_VERSIONS => open_version_list(main),
@@ -8386,6 +8467,7 @@ unsafe fn show_menu(from: Option<HWND>) {
                 id if (ID_INTERVAL_BASE..ID_INTERVAL_BASE + INTERVALS.len()).contains(&id) => {
                     let minutes = INTERVALS[id - ID_INTERVAL_BASE].0;
                     save_dword("RefreshMinutes", minutes);
+                    with_app(|a| a.keyboard_interval_ms = u64::from(minutes) * 60_000);
                     SetTimer(Some(main), TIMER_POLL, minutes * 60_000, None);
                 }
                 id if id >= settings::MERGE_ID_BASE => {
@@ -9389,6 +9471,24 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 with_app(|a| a.on_result(devices));
                 LRESULT(0)
             }
+            WM_INPUT => {
+                with_app(|a| a.on_keyboard_input(lp));
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_INPUT_DEVICE_CHANGE => {
+                with_app(|a| {
+                    if let Some(id) = a.keyboard_input.device_changed(lp) {
+                        a.keyboard_pending.remove(&id);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_KEYBOARD_BATTERY => {
+                if let Some((id, at, reading)) = batteryhub::window_results::take(hwnd, msg, wp) {
+                    with_app(|a| a.keyboard_read_done(id, at, reading));
+                }
+                LRESULT(0)
+            }
             WM_SAME_NAME_PROMPT => {
                 on_same_name_prompt();
                 LRESULT(0)
@@ -9613,6 +9713,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_POWERBROADCAST if wp.0 == PBT_APMSUSPEND => {
                 with_app(|a| {
+                    a.keyboard_input.reset();
+                    a.keyboard_pending.clear();
                     a.stop_alerts();
                     a.save_history_now();
                 });
@@ -9785,8 +9887,12 @@ fn main() {
             ..Default::default()
         };
         let _ = RegisterDeviceNotificationW(HANDLE(main.0), &mut filter as *mut _ as *const c_void, DEVICE_NOTIFY_WINDOW_HANDLE);
+        if let Err(e) = keyboard_input::KeyboardInput::register(main) {
+            dbg_log(&format!("could not register keyboard activity: {e}"));
+        }
         with_app(|a| {
             a.main = main;
+            a.keyboard_interval_ms = u64::from(refresh_minutes()) * 60_000;
             a.taskbar_created = taskbar_created;
             if RegisterShellHookWindow(main).as_bool() {
                 a.shell_msg = RegisterWindowMessageW(w!("SHELLHOOK"));

@@ -128,6 +128,8 @@ pub struct DeviceStatus {
     pub percent: i32,
     /// Unix time of the last battery reading, when its source supplied a known measurement time.
     pub measured_at: Option<u64>,
+    /// The driver reused a reading without requesting a new measurement.
+    pub cached: bool,
     /// Extra breakdown, e.g. "L 80%, R 75%, case 40%".
     pub detail: String,
     /// Earbuds that report each bud: their levels (`percent` is the lower one in use).
@@ -166,6 +168,7 @@ impl Default for DeviceStatus {
             kind: DeviceKind::Other,
             percent: -1,
             measured_at: None,
+            cached: false,
             detail: String::new(),
             buds: None,
             level_text: String::new(),
@@ -187,7 +190,7 @@ impl Default for DeviceStatus {
 
 impl DeviceStatus {
     pub(crate) fn stamp_measurement(&mut self) {
-        if self.connected && !self.asleep && (0..=100).contains(&self.percent) {
+        if self.connected && !self.asleep && !self.cached && (0..=100).contains(&self.percent) {
             self.measured_at.get_or_insert_with(crate::history::now_secs);
         }
     }
@@ -507,7 +510,9 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::blackshark_v2pro::poll(&mut ctx);
     drivers::corsair::poll(&mut ctx);
     drivers::corsair_bragi::poll(&mut ctx);
-    drivers::aula::poll(&mut ctx);
+    if ids.iter().any(|&(vid, pid)| drivers::aula::is_receiver(vid, pid)) {
+        drivers::aula::poll_selected(&mut ctx, ids);
+    }
     drivers::atk::poll(&mut ctx);
     drivers::atk_serial::poll(&mut ctx);
     drivers::mchose::poll(&mut ctx);
@@ -674,7 +679,12 @@ pub fn poll_all_devices() -> Vec<DeviceStatus> {
 /// Queries every supported device. `rescan` = enumerate the HID devices again; otherwise the list
 /// from the last enumeration is reused (only the battery levels are read).
 pub fn poll_devices(rescan: bool) -> Vec<DeviceStatus> {
-    in_mta(|| poll_with(hid_collections(rescan)))
+    poll_taskbar_devices(rescan, true)
+}
+
+/// Background taskbar snapshots reuse BY keyboard readings unless the user explicitly refreshes.
+pub fn poll_taskbar_devices(rescan: bool, refresh_keyboards: bool) -> Vec<DeviceStatus> {
+    in_mta(|| poll_with(hid_collections(rescan), refresh_keyboards))
 }
 
 /// Reads only the AirPods / Beats (their broadcasts): the quick read uses it so taking a bud out
@@ -713,7 +723,7 @@ fn in_mta(f: impl FnOnce() -> Vec<DeviceStatus>) -> Vec<DeviceStatus> {
     out
 }
 
-fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
+fn poll_with(colls: Vec<HidColl>, refresh_keyboards: bool) -> Vec<DeviceStatus> {
     let colls: Vec<HidColl> = colls.into_iter().filter(|c| !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
     let mut ctx = PollContext { colls, ..Default::default() };
     let ignored = ignored_devices();
@@ -749,7 +759,11 @@ fn poll_with(colls: Vec<HidColl>) -> Vec<DeviceStatus> {
     drivers::blackshark_v2pro::poll(&mut ctx);
     drivers::corsair::poll(&mut ctx);
     drivers::corsair_bragi::poll(&mut ctx);
-    drivers::aula::poll(&mut ctx);
+    if refresh_keyboards {
+        drivers::aula::poll(&mut ctx);
+    } else {
+        drivers::aula::poll_cached(&mut ctx);
+    }
     drivers::atk::poll(&mut ctx);
     drivers::atk_serial::poll(&mut ctx);
     drivers::mchose::poll(&mut ctx);
