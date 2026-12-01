@@ -150,6 +150,7 @@ fn poll_kone(ctx: &mut PollContext) {
             Some(shown) => {
                 if s.connected {
                     *shown = s;
+                    shown.stamp_measurement();
                 }
                 ctx.claim(VID, pid);
             }

@@ -9,14 +9,25 @@
 //!   request  02 15 00 ...              get base info
 //!   reply    02 15 LL .. SS ...        LL = level 0..100, SS & 0F = 1 charging
 //!
-//! Only this read is sent. While the dongle starts up it shows as 20DD:5130, which does not answer
-//! and is left alone.
+//! 5191 (KP20, checked on hardware by betop-battery), 5159 (KP20D, #327) and 5173 / 5174 (KP70C) are
+//! listed with the same query in vigil-watt's catalogue (MIT, github.com/evren-oct/vigil-watt); not
+//! tried on hardware here.
+//!
+//! Only this read is sent. The 20DD ids (a dongle starting up, or its configuration identity) do
+//! not answer with a level and are left alone.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::Deadline;
 
 const VID: u16 = 0x20BC;
-const PID: u16 = 0x5130;
+/// (PID, key, name)
+const MODELS: [(u16, &str, &str); 5] = [
+    (0x5130, "betop:5130", "BEITONG KP70"),
+    (0x5191, "betop:5191", "BEITONG KP20"),
+    (0x5159, "betop:5159", "BEITONG KP20D"),
+    (0x5173, "betop:5173", "BEITONG KP70C"),
+    (0x5174, "betop:5174", "BEITONG KP70C"),
+];
 const REPORT: u8 = 0x02;
 const BASE_INFO: u8 = 0x15;
 const LEN: usize = 64;
@@ -50,27 +61,21 @@ fn read(c: &HidColl) -> Option<(i32, bool)> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID) {
-        return;
+    for (pid, key, name) in MODELS {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.page() == 0x00FF && c.usage() == 0x0003 && c.in_len() as usize == LEN && c.out_len() as usize == LEN);
+        if colls.is_empty() {
+            continue;
+        }
+        let base = DeviceStatus { key: key.into(), name: name.into(), kind: DeviceKind::Gamepad, via: "2.4 GHz receiver".into(), hw: Some((VID, pid)), grace_sec: 60, ..Default::default() };
+        let s = match colls.iter().find_map(read) {
+            Some((level, charging)) => DeviceStatus { percent: level, charging, ..base },
+            None => DeviceStatus { connected: false, ..base },
+        };
+        ctx.add(s, VID, pid);
     }
-    let colls = ctx.find(VID, PID, |c| c.page() == 0x00FF && c.usage() == 0x0003 && c.in_len() as usize == LEN && c.out_len() as usize == LEN);
-    if colls.is_empty() {
-        return;
-    }
-    let base = DeviceStatus {
-        key: "betop:5130".into(),
-        name: "BEITONG KP70".into(),
-        kind: DeviceKind::Gamepad,
-        via: "2.4 GHz receiver".into(),
-        hw: Some((VID, PID)),
-        grace_sec: 60,
-        ..Default::default()
-    };
-    let s = match colls.iter().find_map(read) {
-        Some((level, charging)) => DeviceStatus { percent: level, charging, ..base },
-        None => DeviceStatus { connected: false, ..base },
-    };
-    ctx.add(s, VID, PID);
 }
 
 #[cfg(test)]

@@ -57,6 +57,7 @@ Dec = Des
 Details = Detail
 Device = Perangkat
 Device information = Informasi perangkat
+measured {age} = diukur {age}
 Device key = Kunci perangkat
 Discharge history = Riwayat pengosongan
 Discharge rate = Kecepatan pengosongan

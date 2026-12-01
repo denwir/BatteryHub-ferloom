@@ -58,7 +58,7 @@ pub fn poll(ctx: &mut PollContext) {
     // The receiver stays plugged in with the microphone off: nothing else may report it.
     ctx.claim(VID, PID);
     let Some(percent) = colls.iter().find_map(|c| HidDev::open(c)?.ask(&request(), 1000, parse)) else { return };
-    ctx.out.push(DeviceStatus {
+    ctx.push(DeviceStatus {
         key: "maono:pd200w".into(),
         name: "MAONO PD200W".into(),
         kind: DeviceKind::Microphone,

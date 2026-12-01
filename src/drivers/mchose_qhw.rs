@@ -23,7 +23,7 @@ struct State {
     path: String,
     asked: Option<Instant>,
     sequence: u8,
-    last: Option<(i32, bool)>,
+    last: Option<((i32, bool), u64)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -87,10 +87,10 @@ pub fn poll(ctx: &mut PollContext) {
     }
     if st.asked.is_none_or(|asked| asked.elapsed() >= ASK_EVERY) {
         st.asked = Some(Instant::now());
-        st.last = query(c, st.sequence);
+        st.last = query(c, st.sequence).map(|reading| (reading, crate::history::now_secs()));
         st.sequence = st.sequence.wrapping_add(1);
     }
-    let Some((percent, charging)) = st.last else { return };
+    let Some(((percent, charging), measured_at)) = st.last else { return };
     ctx.add(
         DeviceStatus {
             key: "mchose:3837:1015:g87v3".into(),
@@ -98,6 +98,7 @@ pub fn poll(ctx: &mut PollContext) {
             kind: DeviceKind::Keyboard,
             via: "2.4 GHz receiver".into(),
             percent,
+            measured_at: Some(measured_at),
             charging,
             hw: Some((VID, PID)),
             grace_sec: 1800,

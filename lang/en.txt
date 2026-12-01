@@ -58,6 +58,7 @@ Dec = Dec
 Details = Details
 Device = Device
 Device information = Device information
+measured {age} = measured {age}
 Device key = Device key
 Discharge history = Discharge history
 Discharge rate = Discharge rate

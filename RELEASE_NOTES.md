@@ -1,4 +1,4 @@
-# BatteryHub v2.1.1 (Rust)
+# BatteryHub v2.2 (Rust)
 
 An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). All credit for the original idea, look and device protocols goes to the original project.
 
@@ -6,10 +6,51 @@ An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of 
 
 | File | |
 |---|---|
-| `BatteryHub-Taskbar-Setup-v2.1.1.exe` | Setup: Install / Update / Uninstall |
+| `BatteryHub-Taskbar-Setup-v2.2.exe` | Setup: Install / Update / Uninstall |
 | `SHA256SUMS.txt` | Checksum |
 
 Already installed? Use *Check for updates...* in the right-click menu (v1.1 and later), or run the new setup and click **Update**. Your settings and autostart choice are kept.
+
+## New in v2.2
+
+### Added
+
+- **Many more devices**, most of them not tried on hardware here. The full list with ids is in the README.
+  - **Mice:** AJAZZ AJ139P V3 MAX, ATK A9 Air+ (#940) and A9 PLUS 2.0 NK, HATOR Pulsar 3 PRO ([LysniakAndrii](https://github.com/LysniakAndrii), #914) and Quasar 3WL, DAREU CM610 MAX and AE6 V2, Ardor Gaming Prime, Ironcat One Pro, Glorious Model O PRO Wireless, Red Square Airox SE ([ri-v-al](https://github.com/ri-v-al), #915), Genesis Zircon 660 / 660 Pro / 500 G2, MCHOSE AX5 Pro Max, Ninjutso Sora V3, SteelSeries Prime Mini Wireless, iRocks M31R, Keychron TurboLink 8K and G6 HE 8K, Rapoo `24AE:1214`, LAMZU on the 8K Dongle V2, Fantech-style `32C2:0064`.
+  - **Keyboards:** AULA HERO 68 Air / 75 HE, MCHOSE G98 V2 / G98 Pro and Mix 87-III, HATOR Skyfall 65, CHERRY MX 8.3, Keychron K10 HE ANSI ([Demonica22](https://github.com/Demonica22), #916).
+  - **Headsets:** SteelSeries Arctis Nova 7 WoW, Razer Nari Essential, Turtle Beach Stealth Pro II, XIBERIA T7 / T10 / K03S / K06S, VXE V1 and Havit H2039BG (experimental).
+  - **Controllers:** 8BitDo Ultimate 3C+ over 2.4 GHz ([highemissions](https://github.com/highemissions), #911) and `2DC8:3106`, BEITONG KP20 / KP20D / KP70C.
+- **Headphones connected through BlueCaster**, by [4679](https://github.com/4679) (#932).
+- The hover card shows **how old a measurement is**, by [ri-v-al](https://github.com/ri-v-al) (#919).
+- **`batteryhub-json`** for scripts and other apps: every device once, as JSON, by [igoredm](https://github.com/igoredm) (#908). Built from source (`cargo build --release --bin batteryhub-json`); not part of the setup.
+
+### Fixed
+
+- **Logitech:** a late answer from a sleeping mouse could be taken for the next one and make the level jump.
+- A switched-off **Steam Controller** now counts as disconnected.
+- **HyperX Cloud Stinger Core:** a stale reply no longer shows as 5 % (#922).
+- **HyperX Cloud Stinger 2** and **Razer Barracuda X (2022)** are asked at most once a minute instead of every 10 seconds (the original C++ BatteryHub fixed headsets going mute or dropping the link this way).
+- **HECATE G5 Max:** more replies are accepted, and a silent cable no longer hides the receiver (from [byAmios](https://github.com/byAmios), #929).
+- **Xbox Wireless Headset:** read from the headset's own status message when Windows gives nothing (#721).
+- **Rapoo VT3 Max:** shown on battery too, not only while charging (#424).
+- **AKG N9:** answers split into parts are put together.
+- **AULA keyboards:** while on the cable, the level from before charging is shown instead of a frozen one.
+- **MCHOSE V9 Pro:** the charging and full states are recognised, and one unanswered query no longer removes it.
+- **Pulsar** mice on the PRO Dongle: valid replies are no longer rejected.
+- Pads that only act as a **DualShock 4** show `?` instead of a constant 5 %.
+- **Xbox 360-type pads** are listed beside Xbox controllers.
+- **Auto-hidden taskbars** on other monitors: widgets are no longer moved or recreated while the taskbar is hidden (#901, please confirm).
+- The mouse behind AJAZZ receivers keeps its level while it sleeps (#915); translated labels fit in *Device information* ([ri-v-al](https://github.com/ri-v-al), #920).
+- `--listen`: its OK window opens on top instead of behind PowerShell.
+
+### Changed
+
+- **Under 1 MB in Task Manager:** memory over 0.7 MB is handed back to Windows at once, also at start. On one PC the whole widget takes under half a second of processor time a minute, a third of the original's.
+- **Show CPU, GPU and RAM:** the graphics load comes from Windows itself, as in Task Manager; NVIDIA's library (about 20 MB at start) is no longer loaded.
+- The *Help* menu's release list and the automatic update check run in short-lived processes of their own.
+- **Less processor with Show CPU, GPU and RAM**, most of all at start: the graphics card is asked only what is needed, and the CPU temperature, which never showed a value, is no longer read.
+- **Bluetooth** headphones and earbuds read by BatteryHub itself (Sony, Anker Soundcore, Galaxy Buds, Nothing / CMF, Moto Buds) are asked every 5 minutes instead of every minute, so level and charging can lag by that much.
+- A **Barracuda X (2022)** that does not answer is asked less and less often: after switching it on, it can take up to 5 minutes to show.
 
 ## New in v2.1.1
 

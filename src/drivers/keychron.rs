@@ -139,6 +139,37 @@ struct KbState {
     retry: HashMap<u16, Instant>,
     /// Keyboards that answered A4 once (patched firmware): shown as off when they disconnect.
     answered: HashSet<u16>,
+    /// When the K10 HE was last listened for and stayed silent.
+    k10_silent: Option<Instant>,
+}
+
+const K10_HE_ANSI: u16 = 0x0EA0;
+/// Listening takes 2.6 s: after silence (stock firmware, keyboard off) it waits this long.
+const K10_LISTEN_AGAIN: Duration = Duration::from_secs(5 * 60);
+
+fn lists_k10_ansi(slots: &[u8]) -> bool {
+    slots.starts_with(&[CMD_SLOTS]) && slots.len() >= 2 && slots[2..].chunks_exact(5)
+        .take(usize::from(slots[1]).min(5))
+        .any(|slot| slot[..4] == [0x34, 0x34, 0xA0, 0x0E])
+}
+
+fn parse_k10_push(report: &[u8]) -> Option<KeyboardReading> {
+    // OutersGIT firmware: transport 4 = 2.4 GHz, model 1 = K10 HE.
+    if report.get(5..7)? != [4, 1] {
+        return None;
+    }
+    parse_keyboard(report)
+}
+
+fn listen_k10(d: &HidDev) -> Option<KeyboardReading> {
+    // Firmware pushes about every two seconds. Keep this handle open for one full interval.
+    let deadline = Deadline::in_ms(2600);
+    while !deadline.passed() {
+        if let Some(reading) = parse_k10_push(&d.read(deadline.left_ms())?) {
+            return Some(reading);
+        }
+    }
+    None
 }
 
 static KB: Mutex<Option<KbState>> = Mutex::new(None);
@@ -148,9 +179,18 @@ fn poll_keyboard(ctx: &mut PollContext, rpid: u16) {
     let Some(d) = colls.iter().find_map(HidDev::open) else { return };
     let Some(slots) = raw_query(&d, CMD_SLOTS, 300) else { return };
     let mut guard = KB.lock().unwrap_or_else(|e| e.into_inner());
-    let st = guard.get_or_insert_with(|| KbState { retry: HashMap::new(), answered: HashSet::new() });
+    let st = guard.get_or_insert_with(|| KbState { retry: HashMap::new(), answered: HashSet::new(), k10_silent: None });
     let key = |pid: u16| format!("keychron-kb:{}", hex4(pid));
-    let Some(kb) = parse_slots(&slots) else {
+    let active = parse_slots(&slots);
+    let k10 = active == Some(K10_HE_ANSI) || (active.is_none() && lists_k10_ansi(&slots));
+    let push = if k10 && st.k10_silent.is_none_or(|t| t.elapsed() >= K10_LISTEN_AGAIN) {
+        let push = listen_k10(&d);
+        st.k10_silent = push.is_none().then(Instant::now);
+        push
+    } else {
+        None
+    };
+    let Some(kb) = active.or_else(|| push.as_ref().map(|_| K10_HE_ANSI)) else {
         // Keyboard off, asleep or on its cable.
         let off: Vec<u16> = st.answered.iter().copied().collect();
         drop(guard);
@@ -159,18 +199,26 @@ fn poll_keyboard(ctx: &mut PollContext, rpid: u16) {
         }
         return;
     };
-    if st.retry.get(&kb).is_some_and(|t| Instant::now() < *t) {
+    if push.is_none() && st.retry.get(&kb).is_some_and(|t| Instant::now() < *t) {
         return;
     }
     // After the link has been idle the first request can be lost while it wakes up.
-    let Some(b) = raw_query(&d, CMD_BATTERY, 400).or_else(|| raw_query(&d, CMD_BATTERY, 400)).and_then(|r| parse_keyboard(&r)) else {
-        st.retry.insert(kb, Instant::now() + KB_RETRY_AFTER); // stock firmware
+    let Some(b) = push.or_else(|| {
+        raw_query(&d, CMD_BATTERY, 400).or_else(|| raw_query(&d, CMD_BATTERY, 400)).and_then(|r| parse_keyboard(&r))
+    }) else {
+        if !st.answered.contains(&kb) { // fixes keychron disconnects
+            st.retry.insert(kb, Instant::now() + KB_RETRY_AFTER); 
+        }
         return;
     };
     st.retry.remove(&kb);
     st.answered.insert(kb);
     drop(guard);
-    let name = if (0x0A50..=0x0A58).contains(&kb) { "Keychron K5 Max" } else { "Keychron keyboard" };
+    let name = match kb {
+        0x0A50..=0x0A58 => "Keychron K5 Max",
+        0x0A80..=0x0A85 => "Keychron K8 Max",
+        _ => "Keychron keyboard",
+    };
     let s = DeviceStatus {
         percent: b.percent as i32,
         millivolts: b.millivolts,
@@ -191,6 +239,10 @@ fn poll_8k(ctx: &mut PollContext) {
         (0xD028, "Keychron Ultra-Link 8K", "2.4 GHz receiver"),
         (0xD029, "Keychron mouse", "2.4 GHz receiver"),
         (0xD026, "Keychron mouse", "2.4 GHz receiver"),
+        // The TurboLink 8K receiver and the G6 HE 8K on its cable, with the same collection (the
+        // original C++ BatteryHub 1.1.3, from user reports; not tried on hardware).
+        (0xD05A, "Keychron TurboLink 8K", "2.4 GHz receiver"),
+        (0xD09D, "Keychron G6 HE 8K", "USB cable"),
     ] {
         if ctx.is_claimed(VID, pid) {
             continue;
@@ -208,7 +260,7 @@ fn poll_8k(ctx: &mut PollContext) {
         };
         let s = match (0..3).find_map(|_| d.ask(&vgn_kc2::request(), 500, vgn_kc2::status)) {
             Some((percent, charging)) => DeviceStatus { percent, charging, ..base },
-            None if matches!(pid, 0xD029 | 0xD026) => continue,
+            None if matches!(pid, 0xD029 | 0xD026 | 0xD05A) => continue,
             None => DeviceStatus { connected: false, ..base },
         };
         ctx.add(s, VID, pid);
@@ -238,6 +290,18 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn k10_push_while_slot_is_asleep() {
+        assert!(lists_k10_ansi(&[0xB2, 1, 0x34, 0x34, 0xA0, 0x0E, 0]));
+        assert!(!lists_k10_ansi(&[0xB2, 0, 0x34, 0x34, 0xA0, 0x0E, 0]));
+        let mut report = [0xA4, 79, 0x69, 0x0F, 0, 4, 1];
+        assert_eq!(parse_k10_push(&report).unwrap().millivolts, 3945);
+        report[4] = 1;
+        assert!(parse_k10_push(&report).unwrap().charging);
+        report[6] = 3;
+        assert!(parse_k10_push(&report).is_none());
+    }
 
     fn mouse_reply(vid: u16, pid: u16, level: u8, chg: u8) -> Vec<u8> {
         let mut r = vec![0u8; 1001];

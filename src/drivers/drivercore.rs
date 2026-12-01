@@ -22,10 +22,11 @@ const VID: u16 = 0x373E;
 /// also named by lamzuctl. Thorn V2 (0030 / 0032 / 0040, #667) and Orcus (0042 / 0056): ids and the
 /// same query in the original C++ BatteryHub (src/drivers/lamzu.cpp, from LAMZU's Aurora web driver).
 /// The other ids are the rest of that table (Tachi, Inca, Maya, Paro, Thorn, Atlantis, Maya M / X).
-const LAMZU_37B0: [u16; 41] = [
+/// 002E is the "8K Dongle V2" of a device request, with the same feature collection; unconfirmed.
+const LAMZU_37B0: [u16; 42] = [
     0x000E, 0x0015, 0x0030, 0x0032, 0x0040, 0x0042, 0x0056, 0x001F, 0x0005, 0x000B, 0x000C, 0x001C, 0x001E, 0x0009, 0x000F, 0x0010, 0x0011, 0x0013, 0x0007,
     0x000D, 0x0017, 0x0019, 0x001B, 0x0021, 0x0003, 0x0023, 0x0025, 0x0027, 0x0028, 0x002B, 0x002A, 0x003E, 0x003F, 0x002C, 0x0052, 0x003A, 0x003B, 0x0044,
-    0x003C, 0x0050, 0x0046,
+    0x003C, 0x0050, 0x0046, 0x002E,
 ];
 /// The 37B0 ids that are the mouse on its cable.
 // shortcut: cable and receiver of one LAMZU mouse show as two entries; pair them once a user reports both ids.

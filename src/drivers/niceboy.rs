@@ -14,11 +14,21 @@
 //!
 //! The 248A vendor id is shared by other Telink receivers, so only this product id is matched. Only
 //! this read is sent.
+//!
+//! Genesis Zircon mice (331A) take the same request on the same kind of collection: in a USBPcap
+//! capture of a Zircon 660 (#425) the reply `05 28 FA 48 08 04 00` is 4257 mV, 100 %, which is what
+//! Genesis' app showed. 502E (660 Pro) and 503C (500 G2) report the same collection, on another
+//! interface for the latter; they are unconfirmed and listed only once they answer.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 
-const VID: u16 = 0x248A;
-const PID: u16 = 0xFA02;
+/// (vid, pid, interface or -1 for any, key, name)
+const DEVICES: [(u16, u16, i32, &str, &str); 4] = [
+    (0x248A, 0xFA02, 0, "niceboy:fa02", "Wireless mouse (Niceboy MW400 receiver)"),
+    (0x331A, 0x502D, -1, "zircon:502d", "Genesis Zircon 660"),
+    (0x331A, 0x502E, -1, "zircon:502e", "Genesis Zircon 660 Pro"),
+    (0x331A, 0x503C, -1, "zircon:503c", "Genesis Zircon 500 G2"),
+];
 const REPORT: u8 = 0x05;
 const REPLY_MS: u64 = 500;
 const REQUEST: [u8; 4] = [REPORT, 0x24, 0xFA, 0x48];
@@ -51,27 +61,22 @@ fn read(c: &HidColl) -> Option<Reading> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    ctx.poll_receivers(
-        VID,
-        PID,
-        "niceboy:fa02",
-        |c| c.iface == 0 && c.page() == 0x0001 && c.usage() == 0x0000 && c.in_len() == 33 && c.out_len() == 33,
-        |c| {
-            let reading = read(c)?;
-            let base = DeviceStatus {
-                name: "Wireless mouse (Niceboy MW400 receiver)".into(),
-                kind: DeviceKind::Mouse,
-                via: "2.4 GHz receiver".into(),
-                hw: Some((VID, PID)),
-                grace_sec: 1800,
-                ..Default::default()
-            };
-            Some(match reading {
-                Reading::Asleep => DeviceStatus { asleep: true, ..base },
-                Reading::Level { percent, mv, charging } => DeviceStatus { percent, millivolts: mv, charging, ..base },
-            })
-        },
-    );
+    for (vid, pid, iface, key, name) in DEVICES {
+        ctx.poll_receivers(
+            vid,
+            pid,
+            key,
+            |c| (iface < 0 || c.iface == iface) && c.page() == 0x0001 && c.usage() == 0x0000 && c.in_len() == 33 && c.out_len() == 33,
+            |c| {
+                let reading = read(c)?;
+                let base = DeviceStatus { name: name.into(), kind: DeviceKind::Mouse, via: "2.4 GHz receiver".into(), hw: Some((vid, pid)), grace_sec: 1800, ..Default::default() };
+                Some(match reading {
+                    Reading::Asleep => DeviceStatus { asleep: true, ..base },
+                    Reading::Level { percent, mv, charging } => DeviceStatus { percent, millivolts: mv, charging, ..base },
+                })
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -86,5 +91,7 @@ mod tests {
         assert_eq!(decode(&[0x05, 0x49, 0xFA, 0x47, 0xEA, 0x03, 0x00]), None);
         assert_eq!(percent(3000), 10);
         assert_eq!(percent(4300), 100);
+        // The Zircon 660 of #425, shown as 100 % by its app.
+        assert_eq!(decode(&[0x05, 0x28, 0xFA, 0x48, 0x08, 0x04, 0x00]), Some(Reading::Level { percent: 100, mv: 4257, charging: false }));
     }
 }

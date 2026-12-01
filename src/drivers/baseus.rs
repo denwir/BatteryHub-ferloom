@@ -68,6 +68,9 @@ pub(super) fn key(addr: u64) -> String {
 
 /// Connected classic devices carrying the buds' name.
 fn connected() -> Vec<(u64, String)> {
+    if !super::bluetooth::any_connected() {
+        return Vec::new();
+    }
     let Some(set) = DevSet::present(Some("BTHENUM")) else { return Vec::new() };
     let mut out: Vec<(u64, String)> = Vec::new();
     for n in set.nodes() {
@@ -185,6 +188,7 @@ pub fn poll(ctx: &mut PollContext) {
             kind: DeviceKind::Earbuds,
             via: "Bluetooth".into(),
             percent,
+            measured_at: crate::device::measurement_time(at),
             charging,
             detail: format!("{}  {case}", buds.text()),
             buds: Some(buds),

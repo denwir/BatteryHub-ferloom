@@ -21,7 +21,9 @@ use crate::hid::{HidColl, HidDev};
 use crate::util::{Deadline, hex4};
 
 const VID: u16 = 0x1EA7;
-const PIDS: [u16; 2] = [0x0066, 0x0064];
+/// 32C2:0064: another "2.4G Mouse" dongle with the same collection (the original C++ BatteryHub 1.1.3,
+/// from a request; not tried on hardware).
+const DONGLES: [(u16, u16); 3] = [(VID, 0x0066), (VID, 0x0064), (0x32C2, 0x0064)];
 const REPORT: u8 = 0xB5;
 const REQUEST: [u8; 8] = [REPORT, 0x05, 0, 0, 0, 0, 0, 0];
 const WAIT_MS: u64 = 1200;
@@ -63,25 +65,25 @@ fn read(c: &HidColl) -> Option<(i32, bool)> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    for pid in PIDS {
-        if ctx.is_claimed(VID, pid) {
+    for (vid, pid) in DONGLES {
+        if ctx.is_claimed(vid, pid) {
             continue;
         }
-        let colls = ctx.find(VID, pid, |c| c.page() == 0xFFB5 && c.usage() == 0x0001 && c.in_len() == 8 && c.out_len() == 8);
+        let colls = ctx.find(vid, pid, |c| c.page() == 0xFFB5 && c.usage() == 0x0001 && c.in_len() == 8 && c.out_len() == 8);
         let Some((percent, connected)) = colls.iter().find_map(read) else { continue };
         ctx.add(
             DeviceStatus {
-                key: format!("raigor:{}:{}", hex4(VID), hex4(pid)),
+                key: format!("raigor:{}:{}", hex4(vid), hex4(pid)),
                 name: "Fantech Raigor".into(),
                 kind: DeviceKind::Mouse,
                 via: "2.4 GHz receiver".into(),
-                hw: Some((VID, pid)),
+                hw: Some((vid, pid)),
                 grace_sec: 1800,
                 percent,
                 connected,
                 ..Default::default()
             },
-            VID,
+            vid,
             pid,
         );
     }

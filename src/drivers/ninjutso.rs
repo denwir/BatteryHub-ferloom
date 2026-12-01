@@ -71,9 +71,27 @@ fn query(c: &HidColl, cable: bool) -> Option<Reading> {
 }
 
 const TEN_VID: u16 = 0x093A;
-/// Cable first: both connections are one mouse.
-const TEN_PIDS: [u16; 2] = [0xE020, 0xEB01];
 const TEN_LEN: usize = 16;
+
+/// A mouse read over feature report 06.
+struct Feature06 {
+    /// Cable first: both connections are one mouse.
+    pids: [u16; 2],
+    key: &'static str,
+    name: &'static str,
+    /// Command 13 (online) is asked first. The Sora V3 has no documented one: its level is 1..=100.
+    asks_online: bool,
+}
+
+const FEATURE06: [Feature06; 2] = [
+    Feature06 { pids: [0xE020, 0xEB01], key: "ninjutso:093a:eb01", name: "Ninjutso Ten / Ten Air", asks_online: true },
+    Feature06 { pids: [0xE010, 0xEB02], key: "ninjutso:093a:eb02", name: "Ninjutso Sora V3", asks_online: false },
+];
+
+/// Whether a level read from `m` can be shown.
+fn level_ok(m: &Feature06, level: u8) -> bool {
+    level <= 100 && (m.asks_online || level > 0)
+}
 
 pub fn ten_request(cmd: u8) -> [u8; TEN_LEN] {
     let mut r = [0u8; TEN_LEN];
@@ -98,36 +116,40 @@ fn ten_ask(d: &HidDev, cmd: u8) -> Option<u8> {
     })
 }
 
-/// `(level, charging)` of a Ten / Ten Air that is online.
-fn ten_query(c: &HidColl) -> Option<(i32, bool)> {
+/// `(level, charging)` of a mouse that answers (and, where asked, says it is online).
+fn ten_query(c: &HidColl, m: &Feature06) -> Option<(i32, bool)> {
     let d = HidDev::open_feature_only(c)?;
-    if ten_ask(&d, 0x13)? != 1 {
+    if m.asks_online && ten_ask(&d, 0x13)? != 1 {
         return None;
     }
-    let level = ten_ask(&d, 0x12).filter(|&l| l <= 100)?;
+    let level = ten_ask(&d, 0x12).filter(|&l| level_ok(m, l))?;
     Some((i32::from(level), ten_ask(&d, 0x11)? != 0))
 }
 
 /// Ninjutso Ten / Ten Air (#784): NinjaForce's feature report 06 on FF01:0001, commands 13 (online),
 /// 12 (level), 11 (charging), as documented by the original C++ BatteryHub (tested there on a Ten Air)
 /// and ninjutso-battery-tray (github.com/DrStopor).
-fn poll_ten(ctx: &mut PollContext) {
-    for pid in TEN_PIDS {
+///
+/// Ninjutso Sora V3 (receiver EB02, cable E010, #198): the same report and commands 12 / 11, as
+/// OpenMouse's ninjutso codecs document NinjaForce's client, also used by battery-hub (table.js) and
+/// HaloBattery (providers/ninjutso_sora_v3.py). Not tried on hardware here.
+fn poll_feature06(ctx: &mut PollContext, m: &Feature06) {
+    for pid in m.pids {
         if ctx.is_claimed(TEN_VID, pid) {
             continue;
         }
-        let key = "ninjutso:093a:eb01".to_string();
+        let key = m.key.to_string();
         if ctx.out.iter().any(|o| o.key == key) {
             ctx.claim(TEN_VID, pid);
             continue;
         }
         let colls = ctx.find(TEN_VID, pid, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.feat_len() as usize == TEN_LEN);
-        let Some((percent, charging)) = colls.iter().find_map(ten_query) else { continue };
+        let Some((percent, charging)) = colls.iter().find_map(|c| ten_query(c, m)) else { continue };
         let s = DeviceStatus {
             key,
-            name: "Ninjutso Ten / Ten Air".into(),
+            name: m.name.into(),
             kind: DeviceKind::Mouse,
-            via: if pid == 0xE020 { "USB cable" } else { "2.4 GHz receiver" }.into(),
+            via: if pid == m.pids[0] { "USB cable" } else { "2.4 GHz receiver" }.into(),
             hw: Some((TEN_VID, pid)),
             grace_sec: 1800,
             percent,
@@ -139,7 +161,9 @@ fn poll_ten(ctx: &mut PollContext) {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    poll_ten(ctx);
+    for m in &FEATURE06 {
+        poll_feature06(ctx, m);
+    }
     for pid in [CABLE, RECEIVER] {
         if ctx.is_claimed(VID, pid) {
             continue;
@@ -193,6 +217,9 @@ mod tests {
         assert_eq!(ten_parse(&r, 0x12), Some(71));
         assert_eq!(ten_parse(&r, 0x13), None);
         assert_eq!(ten_parse(&r[..15], 0x12), None);
+        let [ten, sora] = &FEATURE06;
+        assert!(level_ok(ten, 0) && level_ok(sora, 1) && level_ok(sora, 100));
+        assert!(!level_ok(sora, 0) && !level_ok(ten, 101)); // a request read back carries 0
     }
 
     #[test]

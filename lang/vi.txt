@@ -57,6 +57,7 @@ Dec = Thg 12
 Details = Chi tiết
 Device = Thiết bị
 Device information = Thông tin thiết bị
+measured {age} = đo {age}
 Device key = Khóa thiết bị
 Discharge history = Lịch sử xả
 Discharge rate = Tốc độ xả

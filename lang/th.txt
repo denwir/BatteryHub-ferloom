@@ -57,6 +57,7 @@ Dec = ธ.ค.
 Details = รายละเอียด
 Device = อุปกรณ์
 Device information = ข้อมูลอุปกรณ์
+measured {age} = วัดเมื่อ {age}
 Device key = คีย์อุปกรณ์
 Discharge history = ประวัติการคายประจุ
 Discharge rate = อัตราการคายประจุ

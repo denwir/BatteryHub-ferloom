@@ -57,6 +57,7 @@ Dec = 12月
 Details = 詳細資料
 Device = 裝置
 Device information = 裝置資訊
+measured {age} = {age}測量
 Device key = 裝置金鑰
 Discharge history = 放電記錄
 Discharge rate = 放電速度

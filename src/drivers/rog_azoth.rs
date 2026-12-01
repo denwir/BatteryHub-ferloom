@@ -97,7 +97,7 @@ pub fn poll(ctx: &mut PollContext) {
         };
         // The 96 HE shares its receiver with a mouse, which another driver reads.
         if pid == 0x1AD0 {
-            ctx.out.push(DeviceStatus { vid: VID, ..s });
+            ctx.push(DeviceStatus { vid: VID, ..s });
         } else {
             ctx.add(s, VID, pid);
         }

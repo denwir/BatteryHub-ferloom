@@ -174,6 +174,9 @@ fn sounds_audio(name: &str) -> bool {
 /// Paired buds that Windows reports as connected. Addresses are stable for a paired classic/LE
 /// device, so they can be used both as the key and for opening the GATT session.
 fn paired() -> Vec<Found> {
+    if !super::bluetooth::any_connected() {
+        return Vec::new();
+    }
     let mut out: BTreeMap<u64, Found> = BTreeMap::new();
     for enumerator in ["BTHENUM", "BTHLE", "BTHLEDEVICE"] {
         let Some(set) = DevSet::present(Some(enumerator)) else { continue };
@@ -325,45 +328,53 @@ fn cache() -> &'static Mutex<HashMap<u64, (Instant, Battery)>> {
     M.get_or_init(Default::default)
 }
 
-fn retry_after() -> &'static Mutex<HashMap<u64, Instant>> {
-    static M: OnceLock<Mutex<HashMap<u64, Instant>>> = OnceLock::new();
+/// (earliest next read, failed reads in a row)
+fn next_read() -> &'static Mutex<HashMap<u64, (Instant, u32)>> {
+    static M: OnceLock<Mutex<HashMap<u64, (Instant, u32)>>> = OnceLock::new();
     M.get_or_init(Default::default)
 }
 
-const CACHE_SECS: u64 = 300;
-const RETRY_SECS: u64 = 30;
+const CACHE_SECS: u64 = 660;
+
+/// A session at most every five minutes, as for the other Bluetooth audio devices (bt_link.rs);
+/// 5, 10, 20, then 30 minutes after failed ones.
+fn wait_secs(failures: u32) -> u64 {
+    (300 << failures.saturating_sub(1).min(3)).min(1800)
+}
 const SPP_MS: u64 = 4000;
 static SEQ: AtomicU16 = AtomicU16::new(0);
 
 pub fn poll(ctx: &mut PollContext) {
     let devices = paired();
+    // Buds that disconnected are read at once when they come back.
+    if let Ok(mut m) = next_read().lock() {
+        m.retain(|addr, _| devices.iter().any(|d| d.addr == *addr));
+    }
     if devices.is_empty() {
         return;
     }
     for d in devices {
         let now = Instant::now();
         let mut fresh = None;
-        if retry_after().lock().is_ok_and(|m| m.get(&d.addr).is_none_or(|at| at.elapsed().as_secs() >= RETRY_SECS)) {
+        if next_read().lock().is_ok_and(|m| m.get(&d.addr).is_none_or(|&(at, _)| now >= at)) {
             fresh = ask_spp(d.addr).or_else(|| open(d.addr, &SERVICES).and_then(|link| ask(&link)));
-            if fresh.is_none() {
-                if let Ok(mut m) = retry_after().lock() {
-                    m.insert(d.addr, now);
-                }
-            } else if let Ok(mut m) = retry_after().lock() {
-                m.remove(&d.addr);
+            if let Ok(mut m) = next_read().lock() {
+                let failures = if fresh.is_some() { 0 } else { m.get(&d.addr).map_or(0, |&(_, n)| n) + 1 };
+                m.insert(d.addr, (Instant::now() + Duration::from_secs(wait_secs(failures)), failures));
             }
         }
-        let b = if let Some(b) = fresh {
+        let (at, b) = if let Some(b) = fresh {
+            let at = Instant::now();
             if let Ok(mut m) = cache().lock() {
-                m.insert(d.addr, (now, b));
+                m.insert(d.addr, (at, b));
             }
-            b
+            (at, b)
         } else {
             let Some((at, b)) = cache().lock().ok().and_then(|m| m.get(&d.addr).copied()) else { continue };
             if at.elapsed().as_secs() > CACHE_SECS {
                 continue;
             }
-            b
+            (at, b)
         };
         let buds = Buds {
             left: b.left,
@@ -380,6 +391,7 @@ pub fn poll(ctx: &mut PollContext) {
             kind: DeviceKind::Earbuds,
             via: "Bluetooth".into(),
             percent,
+            measured_at: if percent >= 0 { crate::device::measurement_time(at) } else { None },
             charging,
             buds: Some(buds),
             detail: format!("{}  {}", buds.text(), case),

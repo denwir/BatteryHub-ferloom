@@ -20,6 +20,13 @@ fn wgi_vendor(vid: u16) -> bool {
     vid == 0x045E || vid == 0x3537
 }
 
+/// Whether Windows.Gaming.Input holds a measured level for this pad. Xbox 360-type pads (also many
+/// third-party ones in X-input mode) only know four steps (the original C++ BatteryHub 1.1.3,
+/// coarse_level.h).
+fn wgi_real_battery(vid: u16, pid: u16) -> bool {
+    wgi_vendor(vid) && !(vid == 0x045E && matches!(pid, 0x028E | 0x0719 | 0x02A1))
+}
+
 /// Windows synthesizes a 1000/1000 Discharging WGI battery report for Xbox 360 (`045E:028E`) and
 /// wired/emulated XInput controllers whose XInput slot reports `BATTERY_TYPE_WIRED` or `UNKNOWN`.
 pub fn is_synthetic_wgi_report(vid: u16, pid: u16, rem: i32, full: i32, st: BatteryStatus, xinput_no_battery: bool) -> bool {
@@ -63,7 +70,7 @@ fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
         let Ok(raw) = list.GetAt(i) else { continue };
         let vid = raw.HardwareVendorId().unwrap_or(0);
         let pid = raw.HardwareProductId().unwrap_or(0);
-        if ctx.is_claimed(vid, pid) || !wgi_vendor(vid) {
+        if ctx.is_claimed(vid, pid) || !wgi_real_battery(vid, pid) {
             continue;
         }
         let Ok(report) = raw.TryGetBatteryReport() else { continue };
@@ -91,9 +98,12 @@ fn poll_wgi(ctx: &mut PollContext) -> (usize, usize) {
             percent: clamp100(rem * 100 / full),
             charging: st == BatteryStatus::Charging,
             xinput_product: Some((vid, pid)),
+            vid,
             ..Default::default()
         };
-        ctx.add(s, vid, pid);
+        // Windows Gaming Input does not expose when it measured this report.
+        ctx.out.push(s);
+        ctx.claim(vid, pid);
         added += 1;
         if vid != 0x045E {
             third += 1;
@@ -164,9 +174,11 @@ pub fn poll(ctx: &mut PollContext) {
             continue;
         }
         let flydigi_hid = product.is_some_and(|(vid, pid)| super::flydigi::supports(vid, pid) && has_vendor_reading((vid, pid)));
+        // A pad that is never among the precise ones is listed also beside them.
+        let coarse_only = product.is_some_and(|(vid, pid)| !wgi_real_battery(vid, pid) && !ctx.is_claimed(vid, pid));
         for ty in [BATTERY_DEVTYPE_GAMEPAD, BATTERY_DEVTYPE_HEADSET] {
             let is_pad = ty == BATTERY_DEVTYPE_GAMEPAD;
-            if is_pad && (bt_xbox || precise > 0 || flydigi_hid) {
+            if is_pad && (flydigi_hid || (bt_xbox || precise > 0) && !coarse_only) {
                 continue; // already shown precisely
             }
             if !is_pad && skip_headset {
@@ -211,6 +223,12 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xbox_360_pads_have_no_measured_level() {
+        assert!(wgi_real_battery(0x045E, 0x0B13) && wgi_real_battery(0x3537, 0x105E));
+        assert!(!wgi_real_battery(0x045E, 0x028E) && !wgi_real_battery(0x045E, 0x0719) && !wgi_real_battery(0x2DC8, 0x310A));
+    }
 
     #[test]
     fn filters_synthetic_wgi_reports() {

@@ -57,6 +57,7 @@ Dec = dec.
 Details = Részletek
 Device = Eszköz
 Device information = Eszközadatok
+measured {age} = mérve {age}
 Device key = Eszközkulcs
 Discharge history = Merülési előzmények
 Discharge rate = Merülési sebesség

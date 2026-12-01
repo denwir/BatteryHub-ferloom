@@ -126,12 +126,13 @@ fn poll_dongle(ctx: &mut PollContext, n: usize, pid: u16, name: &str) {
         };
         l.at.elapsed() < every
     });
-    let reading = match fresh {
-        Some(l) => l.reading,
+    let last = match fresh {
+        Some(l) => l,
         None => {
             let Some(r) = colls.iter().find_map(read) else { return };
-            LAST.lock().unwrap_or_else(|e| e.into_inner())[n] = Some(Last { at: Instant::now(), reading: r });
-            r
+            let last = Last { at: Instant::now(), reading: r };
+            LAST.lock().unwrap_or_else(|e| e.into_inner())[n] = Some(last);
+            last
         }
     };
     let base = DeviceStatus {
@@ -143,8 +144,8 @@ fn poll_dongle(ctx: &mut PollContext, n: usize, pid: u16, name: &str) {
         grace_sec: 60,
         ..Default::default()
     };
-    let s = match reading {
-        Some((level, charging)) => DeviceStatus { percent: level, charging, ..base },
+    let s = match last.reading {
+        Some((level, charging)) => DeviceStatus { percent: level, charging, measured_at: crate::device::measurement_time(last.at), ..base },
         None => DeviceStatus { connected: false, ..base },
     };
     ctx.add(s, VID, pid);

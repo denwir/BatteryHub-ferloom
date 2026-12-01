@@ -57,6 +57,7 @@ Dec = 12월
 Details = 세부 정보
 Device = 장치
 Device information = 장치 정보
+measured {age} = {age} 측정
 Device key = 장치 키
 Discharge history = 방전 기록
 Discharge rate = 방전 속도

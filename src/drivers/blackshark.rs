@@ -38,7 +38,7 @@ const REPLY_WAIT: Duration = Duration::from_secs(3);
 #[derive(Default)]
 struct State {
     running: bool,
-    level: Option<i32>,
+    level: Option<(i32, u64)>,
     charging: bool,
     last_query: Option<Instant>,
     last_reply: Option<Instant>,
@@ -112,7 +112,7 @@ fn listener(c: HidColl) {
                 failures = 0;
                 match decode(&r) {
                     Some(Report::Level(n)) => with(pid, |s| {
-                        s.level = Some(n);
+                        s.level = Some((n, crate::history::now_secs()));
                         s.last_reply = Some(Instant::now());
                         s.silent = false;
                     }),
@@ -187,8 +187,9 @@ pub fn poll(ctx: &mut PollContext) {
             });
         }
         match level {
-            Some(n) if !silent && !on_cable => {
+            Some((n, at)) if !silent && !on_cable => {
                 st.percent = n;
+                st.measured_at = Some(at);
                 // On the cable it charges from USB; the charging report is not always sent.
                 st.charging = charging || pid == cable;
             }

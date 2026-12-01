@@ -8,7 +8,7 @@
 use std::ffi::c_void;
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
+    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
     SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
@@ -20,7 +20,7 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GE
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
 };
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{HSTRING, PCWSTR};
 
@@ -76,29 +76,20 @@ fn open_raw(path: &str, access: u32, overlapped: bool) -> Option<HANDLE> {
 /// Paths of all present HID interfaces (sorted). Cheap: SetupAPI only, no device is opened - used
 /// to notice that a device was plugged in or removed between two reads.
 pub fn interface_paths() -> Vec<String> {
+    let flags = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
+    let guid = unsafe { HidD_GetHidGuid() };
     let mut out = Vec::new();
-    unsafe {
-        let guid = HidD_GetHidGuid();
-        let Ok(di) = SetupDiGetClassDevsW(Some(&guid), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) else {
-            return out;
-        };
-        let mut ifd = SP_DEVICE_INTERFACE_DATA { cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32, ..Default::default() };
-        let mut i = 0;
-        while SetupDiEnumDeviceInterfaces(di, None, &guid, i, &mut ifd).is_ok() {
-            i += 1;
-            let mut need = 0u32;
-            let _ = SetupDiGetDeviceInterfaceDetailW(di, &ifd, None, 0, Some(&mut need), None);
-            if need == 0 {
-                continue;
-            }
-            let mut buf = vec![0u32; (need as usize).div_ceil(4)];
-            let det = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-            (*det).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-            if SetupDiGetDeviceInterfaceDetailW(di, &ifd, Some(det), need, None, None).is_ok() {
-                out.push(PCWSTR((*det).DevicePath.as_ptr()).to_string().unwrap_or_default());
-            }
+    // The list can grow between the two calls: ask again then.
+    for _ in 0..3 {
+        let mut len = 0;
+        if unsafe { CM_Get_Device_Interface_List_SizeW(&mut len, &guid, PCWSTR::null(), flags) } != CR_SUCCESS {
+            break;
         }
-        let _ = SetupDiDestroyDeviceInfoList(di);
+        let mut buf = vec![0u16; len as usize];
+        if unsafe { CM_Get_Device_Interface_ListW(&guid, PCWSTR::null(), &mut buf, flags) } == CR_SUCCESS {
+            out.extend(buf.split(|&c| c == 0).filter(|p| !p.is_empty()).map(String::from_utf16_lossy));
+            break;
+        }
     }
     out.sort();
     out
@@ -288,6 +279,12 @@ impl HidDev {
 
     /// Reads one input report. None on timeout/error.
     pub fn read(&self, timeout_ms: u32) -> Option<Vec<u8>> {
+        let r = self.read_raw(timeout_ms)?;
+        Self::strip(&r, r.len() as u32)
+    }
+
+    /// Like `read`, but keeps a leading zero byte: for handles whose data has no report ID.
+    pub fn read_raw(&self, timeout_ms: u32) -> Option<Vec<u8>> {
         let len = self.c.in_len() as usize;
         if !self.overlapped || len == 0 {
             return None;
@@ -302,7 +299,21 @@ impl HidDev {
             }
         }
         let got = self.wait_io(&mut ov, &ev, timeout_ms)?;
-        Self::strip(&tmp, got)
+        tmp.truncate(got as usize);
+        (got > 0).then_some(tmp)
+    }
+
+    /// Sends a control code without data to the driver behind this handle.
+    pub fn control(&self, code: u32) -> bool {
+        let Some(ev) = Event::new() else { return false };
+        let mut ov = OVERLAPPED { hEvent: ev.0, ..Default::default() };
+        unsafe {
+            let r = DeviceIoControl(self.h, code, None, 0, None, 0, None, Some(&mut ov));
+            if r.is_err() && GetLastError() != ERROR_IO_PENDING {
+                return false;
+            }
+        }
+        self.wait_io(&mut ov, &ev, 1000).is_some()
     }
 
     /// For collections without an interrupt OUT pipe: arms a read, sends `data` with
@@ -447,6 +458,15 @@ pub fn kind_from_collections(all: &[HidColl], vid: u16, pid: u16) -> DeviceKind 
 #[cfg(test)]
 mod tests {
     use super::read_matching_report;
+
+    /// The cached HID list is renewed when these change, so they must name what enumeration opens
+    /// (on a machine without HID devices both are empty).
+    #[test]
+    fn interface_paths_cover_the_enumeration() {
+        let paths: Vec<String> = super::interface_paths().iter().map(|p| p.to_ascii_lowercase()).collect();
+        assert!(super::enum_hid().iter().all(|c| paths.contains(&c.path.to_ascii_lowercase())));
+        assert!(crate::drivers::sdi::present_ids("USB").iter().all(|id| id.to_ascii_uppercase().starts_with("USB\\")));
+    }
 
     #[test]
     fn skips_unrelated_frames_but_stops_on_read_failure() {

@@ -57,6 +57,7 @@ Dec = гру
 Details = Подробиці
 Device = Пристрій
 Device information = Відомості про пристрій
+measured {age} = виміряно {age}
 Device key = Ключ пристрою
 Discharge history = Історія розряджань
 Discharge rate = Швидкість розряджання

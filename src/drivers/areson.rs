@@ -23,7 +23,9 @@ use crate::util::{hex4, sleep_ms};
 const VID: u16 = 0x25A7;
 /// FA4A uses the same two collections as FA07/FA08 (#720); its level has not been confirmed on
 /// hardware, so a device that does not answer simply stays out of the list.
-const PIDS: [u16; 4] = [0xFA07, 0xFA08, 0xFA4A, XTRFY];
+/// FA59 (Ardor Gaming Prime) and FA3F (Ironcat One Pro) report the same two collections; not confirmed
+/// on hardware either.
+const PIDS: [u16; 6] = [0xFA07, 0xFA08, 0xFA4A, 0xFA59, 0xFA3F, XTRFY];
 /// Xtrfy M4 RGB Wireless: the same request, but its reply may carry a plain percentage (the original
 /// C++ BatteryHub, src/drivers/areson.cpp).
 const XTRFY: u16 = 0xFA99;

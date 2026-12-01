@@ -24,7 +24,7 @@ const NAMES: [&str; 18] = [
     "space a40", "liberty ", "sport x", "aerofit", "aeroclip", "sleep a",
 ];
 
-pub(super) const MODEL: Model = Model { matches, read, kind: DeviceKind::Headset, every: 60, keep: 1800 };
+pub(super) const MODEL: Model = Model { matches, read, kind: DeviceKind::Headset, every: super::bt_link::SESSION_EVERY, keep: 1800 };
 
 /// Soundcore's own services: 0CF12D31-FAC3-4553-BD80-D6832E7xxxxx.
 fn vendor(service: u128) -> bool {

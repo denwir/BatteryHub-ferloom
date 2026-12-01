@@ -9,6 +9,7 @@
 //! ("bt:{container}"), so a name, icon and history set before a model got its own driver stay, and
 //! the fallback (bluetooth.rs) leaves the device to the driver.
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -132,6 +133,9 @@ fn service_node(id: &str) -> Option<(u64, u128, bool)> {
 }
 
 fn connected() -> Vec<Device> {
+    if !super::bluetooth::any_connected() {
+        return Vec::new();
+    }
     let Some(set) = DevSet::present(Some("BTHENUM")) else { return Vec::new() };
     let mut devices: BTreeMap<u64, Device> = BTreeMap::new();
     let mut services = Vec::new();
@@ -166,23 +170,27 @@ pub(super) struct Reading {
     pub percent: i32,
     pub charging: bool,
     pub buds: Option<Buds>,
+    pub(super) measured_at: Option<u64>,
 }
 
 impl Reading {
     pub(super) fn level(percent: i32, charging: bool) -> Self {
-        Self { percent, charging, buds: None }
+        Self { percent, charging, buds: None, measured_at: None }
     }
     /// Earbuds show their weaker bud; None when neither bud reports.
     pub(super) fn earbuds(buds: Buds) -> Option<Self> {
         let (percent, charging) = buds.weaker()?;
-        Some(Self { percent, charging, buds: Some(buds) })
+        Some(Self { percent, charging, buds: Some(buds), measured_at: None })
     }
 }
 
 #[derive(Default)]
 struct Slot {
     tried: Option<Instant>,
-    ok: bool,
+    /// Failed reads in a row.
+    failures: u32,
+    /// The full read (see READS) that last asked for the device.
+    seen: Option<u32>,
     running: bool,
     last: Option<(Instant, Reading)>,
 }
@@ -192,8 +200,25 @@ fn slots() -> &'static Mutex<HashMap<String, Slot>> {
     M.get_or_init(Default::default)
 }
 
+/// Models read this rarely, or more rarely, open a session on the audio link: the original C++
+/// BatteryHub 1.1.3 limits those to one in five minutes after a report of videos pausing while it read
+/// headphones (cause not confirmed), and backs off from a device that does not answer.
+pub(super) const SESSION_EVERY: u64 = 300;
+/// Full reads so far, counted by poll(). A device that missed one was away: it is read again at
+/// once. Counted in reads, not seconds, so it holds at every refresh interval.
+static READS: AtomicU32 = AtomicU32::new(0);
+
+/// Seconds until the next read of a model read every `every` seconds.
+fn wait_secs(every: u64, failures: u32) -> u64 {
+    match failures {
+        0 => every,
+        n if every >= SESSION_EVERY => (every << (n - 1).min(3)).min(1800),
+        _ => every.min(60),
+    }
+}
+
 /// The latest answer of the device `id`, at most `keep` seconds old. Starts `read` on a thread of
-/// its own when `every` seconds have passed (a minute at most after a failed one). With
+/// its own when `every` seconds have passed (see wait_secs for failed reads). With
 /// `wait_first` the device's first read is waited for a few seconds.
 pub(super) fn cached(id: &str, every: u64, keep: u64, wait_first: bool, read: impl FnOnce() -> Option<Reading> + Send + 'static) -> Option<Reading> {
     const MAX_RUNNING: usize = 6;
@@ -202,7 +227,12 @@ pub(super) fn cached(id: &str, every: u64, keep: u64, wait_first: bool, read: im
         let mut m = slots().lock().ok()?;
         let can_start = m.values().filter(|slot| slot.running).count() < MAX_RUNNING;
         let slot = m.entry(id.to_string()).or_default();
-        let wait = if slot.ok { every } else { every.min(60) };
+        let reads = READS.load(Ordering::Relaxed);
+        if slot.seen.is_some_and(|n| reads.wrapping_sub(n) > 1) {
+            (slot.tried, slot.failures) = (None, 0);
+        }
+        slot.seen = Some(reads);
+        let wait = wait_secs(every, slot.failures);
         if can_start && !slot.running && slot.tried.is_none_or(|t| t.elapsed().as_secs() >= wait) {
             let (done, rx) = mpsc::channel();
             first = (wait_first && slot.tried.is_none()).then_some(rx);
@@ -214,11 +244,16 @@ pub(super) fn cached(id: &str, every: u64, keep: u64, wait_first: bool, read: im
                 if let Ok(mut m) = slots().lock() {
                     let slot = m.entry(id).or_default();
                     slot.running = false;
-                    slot.ok = got.is_some();
+                    slot.failures = if got.is_some() { 0 } else { slot.failures + 1 };
                     if let Some(mut r) = got {
                         // Charging without a level: the last known one stays next to the bolt.
                         if r.percent < 0 {
-                            r.percent = slot.last.map_or(-1, |l| l.1.percent);
+                            if let Some((_, previous)) = slot.last {
+                                r.percent = previous.percent;
+                                r.measured_at = previous.measured_at;
+                            }
+                        } else {
+                            r.measured_at = Some(crate::history::now_secs());
                         }
                         slot.last = Some((Instant::now(), r));
                     }
@@ -246,6 +281,7 @@ pub(super) fn status(container: &str, name: String, kind: DeviceKind, r: Reading
         kind: if r.buds.is_some() { DeviceKind::Earbuds } else { kind },
         via: "Bluetooth".into(),
         percent: r.percent,
+        measured_at: r.measured_at,
         charging: r.charging,
         buds: r.buds,
         detail,
@@ -342,6 +378,7 @@ pub(super) struct Model {
 const MODELS: [Model; 6] = [sony_mdr::MODEL, nothing_ear::MODEL, soundcore::MODEL, marshall::MODEL, jbl_flip7::MODEL, galaxy_buds::MODEL];
 
 pub fn poll(ctx: &mut PollContext) {
+    READS.fetch_add(1, Ordering::Relaxed);
     let mut jobs = Vec::new();
     for d in connected() {
         let Some(m) = MODELS.iter().find(|m| (m.matches)(&d)) else { continue };
@@ -373,6 +410,12 @@ mod tests {
     }
 
     #[test]
+    fn waits() {
+        assert_eq!((wait_secs(300, 0), wait_secs(300, 1), wait_secs(300, 2), wait_secs(300, 9)), (300, 300, 600, 1800));
+        assert_eq!((wait_secs(120, 1), wait_secs(30, 4)), (60, 30));
+    }
+
+    #[test]
     fn readings_are_cached() {
         let r = cached("test-first", 3600, 3600, true, || Some(Reading::level(55, false)));
         assert_eq!(r.map(|r| r.percent), Some(55));
@@ -380,5 +423,16 @@ mod tests {
         let r = cached("test-first", 3600, 3600, true, || Some(Reading::level(1, false)));
         assert_eq!(r.map(|r| r.percent), Some(55));
         assert!(cached("test-failed", 3600, 3600, true, || None).is_none());
+        // Asked by the next full read too: still not due. Missing from one: read again at once.
+        let read = |percent| cached("test-first", 3600, 3600, true, move || Some(Reading::level(percent, false)));
+        READS.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(read(2).map(|r| r.percent), Some(55));
+        READS.fetch_add(2, Ordering::Relaxed);
+        let _ = read(3); // starts the read
+        let heard = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            read(4).is_some_and(|r| r.percent == 3)
+        });
+        assert!(heard);
     }
 }

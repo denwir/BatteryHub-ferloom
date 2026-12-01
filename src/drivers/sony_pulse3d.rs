@@ -57,13 +57,14 @@ static MODELS: [Model; COUNT] = [
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Status {
     level: Option<i32>,
+    measured_at: Option<u64>,
     charging: bool,
     connected: bool,
 }
 
 impl Default for Status {
     fn default() -> Self {
-        Self { level: None, charging: false, connected: true }
+        Self { level: None, measured_at: None, charging: false, connected: true }
     }
 }
 
@@ -102,10 +103,11 @@ fn decode(r: &[u8]) -> Option<Status> {
     Some(s)
 }
 
-fn remember(last: &mut Option<Status>, r: &[u8]) {
+fn remember(last: &mut Option<Status>, r: &[u8], at: u64) {
     let Some(new) = decode(r) else { return };
     let old = last.unwrap_or_default();
-    *last = Some(Status { level: new.level.or(old.level), charging: new.charging, connected: new.connected });
+    let measured_at = if new.level.is_some() { Some(at) } else { old.measured_at };
+    *last = Some(Status { level: new.level.or(old.level), measured_at, ..new });
 }
 
 fn wanted(i: usize, generation: u32) -> bool {
@@ -116,7 +118,7 @@ fn wanted(i: usize, generation: u32) -> bool {
 fn listen(i: usize, generation: u32, c: HidColl) {
     if let Some(d) = HidDev::open_read_only(&c) {
         if let Some(r) = d.get_input_report(STATUS_ID) {
-            remember(&mut slots()[i].status, &r);
+            remember(&mut slots()[i].status, &r, crate::history::now_secs());
         }
         let mut fails = 0;
         while fails < MAX_FAILS && wanted(i, generation) {
@@ -124,7 +126,7 @@ fn listen(i: usize, generation: u32, c: HidColl) {
             match d.read(READ_MS) {
                 Some(r) => {
                     fails = 0;
-                    remember(&mut slots()[i].status, &r);
+                    remember(&mut slots()[i].status, &r, crate::history::now_secs());
                 }
                 // A timeout takes the whole READ_MS; a read that fails at once means the handle is dead.
                 None if started.elapsed() < Duration::from_millis(u64::from(READ_MS) / 2) => {
@@ -194,6 +196,7 @@ fn poll_model(ctx: &mut PollContext, i: usize) {
         grace_sec: 3600,
         connected: status.connected,
         percent: status.level.unwrap_or(-1),
+        measured_at: status.measured_at,
         charging: status.charging,
         ..Default::default()
     };
@@ -221,9 +224,9 @@ mod tests {
 
     #[test]
     fn decodes_only_the_status_report() {
-        assert_eq!(decode(&report(70, FLAG_CONNECTED)), Some(Status { level: Some(70), charging: false, connected: true }));
-        assert_eq!(decode(&report(80, 0)), Some(Status { level: Some(80), charging: false, connected: false }));
-        assert_eq!(decode(&report(LEVEL_CHARGING, FLAG_CONNECTED)), Some(Status { level: None, charging: true, connected: true }));
+        assert_eq!(decode(&report(70, FLAG_CONNECTED)), Some(Status { level: Some(70), ..Default::default() }));
+        assert_eq!(decode(&report(80, 0)), Some(Status { level: Some(80), connected: false, ..Default::default() }));
+        assert_eq!(decode(&report(LEVEL_CHARGING, FLAG_CONNECTED)), Some(Status { charging: true, ..Default::default() }));
         assert_eq!(decode(&[0xB1, 0, 0, 70, FLAG_CONNECTED, 0, 0, 0]), None); // the rejected output id
         assert_eq!(decode(&report(70, FLAG_CONNECTED)[..7]), None);
     }
@@ -231,20 +234,20 @@ mod tests {
     #[test]
     fn gold_receiver_reports() {
         // Recorded with --listen on a CUHYA-0080: volume 5, balance 100 / 90, level 1, flags 6C (connected).
-        assert_eq!(decode(&[0xB0, 0x05, 0x64, 0x01, 0x6C, 0x13, 0x11, 0x00]), Some(Status { level: Some(1), charging: false, connected: true }));
-        assert_eq!(decode(&[0xB0, 0x05, 0x5A, 0x01, 0x6C, 0x14, 0x11, 0x00]), Some(Status { level: Some(1), charging: false, connected: true }));
+        assert_eq!(decode(&[0xB0, 0x05, 0x64, 0x01, 0x6C, 0x13, 0x11, 0x00]), Some(Status { level: Some(1), ..Default::default() }));
+        assert_eq!(decode(&[0xB0, 0x05, 0x5A, 0x01, 0x6C, 0x14, 0x11, 0x00]), Some(Status { level: Some(1), ..Default::default() }));
         // Sample from hid-playstation-headset: charging, flags 2D (VSS, connected, mode 2).
-        assert_eq!(decode(&[0xB0, 0x01, 0x08, 0x80, 0x2D, 0x14, 0x11, 0x00]), Some(Status { level: None, charging: true, connected: true }));
+        assert_eq!(decode(&[0xB0, 0x01, 0x08, 0x80, 0x2D, 0x14, 0x11, 0x00]), Some(Status { charging: true, ..Default::default() }));
     }
 
     #[test]
     fn charging_keeps_the_last_level() {
-        let mut last = Some(Status { level: Some(40), charging: false, connected: true });
-        remember(&mut last, &report(LEVEL_CHARGING, FLAG_CONNECTED));
-        assert_eq!(last, Some(Status { level: Some(40), charging: true, connected: true }));
-        remember(&mut last, &report(50, FLAG_CONNECTED));
-        assert_eq!(last, Some(Status { level: Some(50), charging: false, connected: true }));
-        remember(&mut last, &report(70, 0));
-        assert_eq!(last, Some(Status { level: Some(70), charging: false, connected: false }));
+        let mut last = Some(Status { level: Some(40), measured_at: Some(100), ..Default::default() });
+        remember(&mut last, &report(LEVEL_CHARGING, FLAG_CONNECTED), 110);
+        assert_eq!(last, Some(Status { level: Some(40), measured_at: Some(100), charging: true, ..Default::default() }));
+        remember(&mut last, &report(50, FLAG_CONNECTED), 120);
+        assert_eq!(last, Some(Status { level: Some(50), measured_at: Some(120), ..Default::default() }));
+        remember(&mut last, &report(70, 0), 130);
+        assert_eq!(last, Some(Status { level: Some(70), measured_at: Some(130), connected: false, ..Default::default() }));
     }
 }

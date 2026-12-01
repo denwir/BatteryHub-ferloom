@@ -116,18 +116,18 @@ fn query(d: &HidDev) -> Option<Reading> {
 /// Last answer per dongle: when it came and what it said.
 static LAST: Mutex<Option<HashMap<u16, (Instant, Reading)>>> = Mutex::new(None);
 
-fn recent(pid: u16) -> Option<Reading> {
+fn recent(pid: u16) -> Option<(Instant, Reading)> {
     let g = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let (at, reading) = g.as_ref()?.get(&pid)?;
-    (at.elapsed() < ASK_EVERY).then_some(*reading)
+    (at.elapsed() < ASK_EVERY).then_some((*at, *reading))
 }
 
-fn remember(pid: u16, reading: Option<Reading>) {
+fn remember(pid: u16, reading: Option<(Instant, Reading)>) {
     let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     match reading {
         Some(r) => {
-            map.insert(pid, (Instant::now(), r));
+            map.insert(pid, r);
         }
         None => {
             map.remove(&pid);
@@ -174,12 +174,16 @@ pub fn poll(ctx: &mut PollContext) {
             Some(r) => Some(r),
             None => {
                 let Some(d) = HidDev::open(&c) else { continue };
-                let r = query(&d);
+                let r = query(&d).map(|r| (Instant::now(), r));
                 remember(pid, r);
                 r
             }
         };
-        ctx.add(status(pid, reading), vid, pid);
+        let mut s = status(pid, reading.map(|(_, reading)| reading));
+        if s.percent >= 0 {
+            s.measured_at = reading.and_then(|(at, _)| crate::device::measurement_time(at));
+        }
+        ctx.add(s, vid, pid);
     }
 }
 

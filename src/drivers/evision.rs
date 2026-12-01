@@ -87,7 +87,7 @@ pub fn parse(r: &[u8], seq: u16) -> Option<Option<(i32, bool)>> {
 struct State {
     seq: u16,
     next_ask: Option<Instant>,
-    last: Option<(i32, bool)>,
+    last: Option<((i32, bool), u64)>,
     answered_once: bool,
 }
 
@@ -191,7 +191,7 @@ pub fn poll(ctx: &mut PollContext) {
             if got.is_some() {
                 st.answered_once = true;
             }
-            st.last = got;
+            st.last = got.map(|reading| (reading, crate::history::now_secs()));
         }
         let (reading, answered_once) = (st.last, st.answered_once);
         drop(st);
@@ -205,9 +205,10 @@ pub fn poll(ctx: &mut PollContext) {
             ..Default::default()
         };
         match reading {
-            Some((level, charging)) => {
+            Some(((level, charging), measured_at)) => {
                 s.percent = level;
                 s.charging = charging;
+                s.measured_at = Some(measured_at);
             }
             // Never answered: receiver present, keyboard off. Answered before: asleep, the app keeps
             // the last level.

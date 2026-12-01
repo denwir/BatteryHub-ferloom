@@ -130,6 +130,7 @@ pub fn poll(ctx: &mut PollContext) {
                 if let Some(o) = ctx.out.iter_mut().find(|o| o.key == key) {
                     if charging || !o.connected {
                         *o = DeviceStatus { percent: level, charging, hw: o.hw, ..base };
+                        o.stamp_measurement();
                     }
                     ctx.claim(VID, pid);
                 } else {

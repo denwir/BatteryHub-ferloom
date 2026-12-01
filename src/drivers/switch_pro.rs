@@ -49,7 +49,9 @@ pub fn poll(ctx: &mut PollContext) {
     }
     if !found.is_empty() {
         ctx.claim(VID, PID);
-        ctx.out.extend(found);
+        for s in found {
+            ctx.push(s);
+        }
     }
 }
 

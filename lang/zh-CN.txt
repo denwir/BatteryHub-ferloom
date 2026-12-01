@@ -57,6 +57,7 @@ Dec = 12月
 Details = 详细信息
 Device = 设备
 Device information = 设备信息
+measured {age} = {age}测量
 Device key = 设备键
 Discharge history = 放电历史
 Discharge rate = 放电速度

@@ -57,6 +57,7 @@ Dec = dez
 Details = Detalhes
 Device = Dispositivo
 Device information = Informações do dispositivo
+measured {age} = medido {age}
 Device key = Chave interna
 Discharge history = Histórico de descarga
 Discharge rate = Taxa de descarga

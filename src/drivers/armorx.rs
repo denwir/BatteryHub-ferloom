@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Devices::Bluetooth::BluetoothAddressType;
 
 use super::bt_link::{Reading, cached, le_battery, le_scan, status};
-use super::sdi::DevSet;
 use crate::device::{DeviceKind, PollContext};
 
 pub const DONGLE: (u16, u16) = (0x045E, 0x0B12);
@@ -60,7 +59,7 @@ fn read() -> Option<Reading> {
 }
 
 fn dongle_present() -> bool {
-    DevSet::present(Some("USB")).is_some_and(|set| set.nodes().iter().any(|n| n.instance_id.to_ascii_uppercase().contains("VID_045E&PID_0B12")))
+    super::sdi::present_ids("USB").iter().any(|id| id.to_ascii_uppercase().contains("VID_045E&PID_0B12"))
 }
 
 pub fn poll(ctx: &mut PollContext) {

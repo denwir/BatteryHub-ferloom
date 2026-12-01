@@ -57,6 +57,7 @@ Dec = pro
 Details = Podrobnosti
 Device = Zařízení
 Device information = Informace o zařízení
+measured {age} = změřeno {age}
 Device key = Klíč zařízení
 Discharge history = Historie vybíjení
 Discharge rate = Rychlost vybíjení

@@ -31,7 +31,16 @@ use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, guess_kind, hex4, interpolate};
 use std::collections::HashMap;
 
-const SW_ID: u8 = 0x0D;
+/// Software ids of the HID++ 2.0 calls, taken in turn. An answer that arrives after its request timed
+/// out (a mouse falling asleep) must not pass for the answer to the next one: the root feature's
+/// answers don't say which feature they are about, so a late one gave another feature's index and
+/// its data was shown as the level (jumps on a PRO X3 Superstrike).
+const SW_IDS: [u8; 4] = [0x0D, 0x0E, 0x0C, 0x09];
+
+fn next_sw_id() -> u8 {
+    static TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    SW_IDS[TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SW_IDS.len()]
+}
 
 /// LIGHTSPEED dongles that speak only HID++ 2.0 and relay one paired device on index 1.
 fn is_passthrough_dongle(pid: u16) -> bool {
@@ -99,7 +108,7 @@ impl Hidpp {
 
     /// HID++ 2.0 call: feature index + function number.
     fn call(&self, idx: u8, feature: u8, func: u8, params: &[u8]) -> Option<Vec<u8>> {
-        match self.request(idx, feature, (func << 4) | SW_ID, params, false, 500) {
+        match self.request(idx, feature, (func << 4) | next_sw_id(), params, false, 500) {
             Reply::Ok(p) => Some(p),
             _ => None,
         }
@@ -468,7 +477,7 @@ fn remembered_unit(id: &UnitSlot) -> Option<String> {
 }
 
 /// Last level read off the charger, per device, for those whose level comes from the voltage.
-static OFF_CHARGER: std::sync::Mutex<Option<HashMap<String, i32>>> = std::sync::Mutex::new(None);
+static OFF_CHARGER: std::sync::Mutex<Option<HashMap<String, (i32, Option<u64>)>>> = std::sync::Mutex::new(None);
 
 /// The charger raises the voltage, so a level worked out from it while charging reads far too high
 /// (issue #823): the level from before charging is shown instead, or none when there is none.
@@ -479,9 +488,9 @@ fn hold_while_charging(s: &mut DeviceStatus) {
     let Ok(mut m) = OFF_CHARGER.lock() else { return };
     let m = m.get_or_insert_with(HashMap::new);
     if s.charging {
-        s.percent = m.get(&s.key).copied().unwrap_or(-1);
+        (s.percent, s.measured_at) = m.get(&s.key).copied().unwrap_or((-1, None));
     } else {
-        m.insert(s.key.clone(), s.percent);
+        m.insert(s.key.clone(), (s.percent, s.measured_at));
     }
 }
 
@@ -517,7 +526,7 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
     let path = main.path.to_lowercase();
     let bluetooth = path.contains("{00001812-") || path.contains("{00001124-");
     let passthrough = is_passthrough_dongle(pid);
-    let ping_ms = |idx: u8, ms: u64| match h.request(idx, 0x00, 0x10 | SW_ID, &[0, 0, 0x5A], false, ms) {
+    let ping_ms = |idx: u8, ms: u64| match h.request(idx, 0x00, 0x10 | next_sw_id(), &[0, 0, 0x5A], false, ms) {
         Reply::Ok(p) if p.len() >= 3 && p[0] >= 2 => Reply::Ok(p),
         r => r,
     };
@@ -572,6 +581,9 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
             Reply::Ok(p) if p.len() >= 3 && p[0] >= 2 => {
                 read_name_and_type20(&h, idx, &mut s);
                 found = read_battery20(&h, idx, pid, &mut s);
+                if found {
+                    s.stamp_measurement();
+                }
                 let read = if found { read_unit_id20(&h, idx) } else { String::new() };
                 if !read.is_empty() {
                     remember_unit(&unit_id, &read);
@@ -593,6 +605,7 @@ fn poll_device(ctx: &mut PollContext, pid: u16, shorts: &[HidColl], longs: &[Hid
         }
         crate::util::debug_log(|| format!("  index {idx}: battery found {found}, '{}' {}%", s.name, s.percent));
         if found {
+            s.stamp_measurement();
             hold_while_charging(&mut s);
             if s.kind == DeviceKind::Other {
                 s.kind = guess_kind(&s.name);
@@ -657,6 +670,13 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_ids_take_turns() {
+        let ids: Vec<u8> = (0..8).map(|_| next_sw_id()).collect();
+        assert!(ids.windows(2).all(|w| w[0] != w[1]));
+        assert!(ids.iter().all(|&id| (1..=15).contains(&id)));
+    }
 
     #[test]
     fn charging_voltage_level_is_held() {

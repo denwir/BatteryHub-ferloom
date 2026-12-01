@@ -93,7 +93,10 @@ pub fn poll(ctx: &mut PollContext) {
 
     // The 0204 cable may report 100% incorrectly indefinitely. Do not query it.
     let wireless = if dongle_present { read_wireless(ctx) } else { None };
-    let (percent, cached) = cache().lock().unwrap_or_else(|e| e.into_inner()).select(wireless, Instant::now());
+    let mut battery = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let (percent, cached) = battery.select(wireless, Instant::now());
+    let measured_at = battery.wireless.and_then(|(_, at)| crate::device::measurement_time(at));
+    drop(battery);
 
     let selected_pid = if cable_present { CABLE } else { RECEIVER };
     let mut status = DeviceStatus {
@@ -103,6 +106,7 @@ pub fn poll(ctx: &mut PollContext) {
         via: if cable_present { "USB cable" } else { "2.4 GHz receiver" }.into(),
         hw: Some((VID, selected_pid)),
         grace_sec: 60,
+        measured_at,
         ..Default::default()
     };
     if let Some(p) = percent {

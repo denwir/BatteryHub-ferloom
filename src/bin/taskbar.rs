@@ -8,7 +8,7 @@
 #[path = "taskbar/tray_space.rs"]
 mod tray_space;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -26,6 +26,7 @@ use batteryhub::{DeviceKind, DeviceStatus};
 use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::Controls::{
     TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_TRACK, TTM_ADDTOOLW, TTM_GETBUBBLESIZE, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
@@ -43,6 +44,8 @@ const WM_TRAY: u32 = WM_APP + 3;
 const WM_QUICK_DONE: u32 = WM_APP + 4;
 const WM_UPDATE_CHECKED: u32 = WM_APP + 5;
 const WM_UPDATE_DOWNLOADED: u32 = WM_APP + 6;
+/// The automatic check's own process ended: its exit code (see update_check_code).
+const WM_AUTO_CHECKED: u32 = WM_APP + 11;
 const WM_SHOW_UPDATED: u32 = WM_APP + 7;
 /// tray_probe found where a secondary taskbar's notification area begins.
 const WM_TRAY_PROBED: u32 = WM_APP + 8;
@@ -95,13 +98,11 @@ const TIMER_BADGE: usize = 28;
 /// Frames of the ring's charging plug / unplug animation.
 const TIMER_RING_CHARGE: usize = 29;
 const TIMER_VIBRATION: usize = 30;
-/// The memory is handed back to Windows: first a while after start-up or after something the user
-/// opened, then every TRIM_EVERY_MS.
-const TIMER_TRIM: usize = 31;
-const TRIM_AFTER_START_MS: u32 = 20_000;
-const TRIM_AFTER_USE_MS: u32 = 5_000;
-const TRIM_EVERY_MS: u32 = 10_000;
-const TRIM_AFTER_READ_MS: u32 = 1_000;
+/// The hover card's relative measurement time is about to change.
+const TIMER_CARD_AGE: usize = 32;
+/// Private memory the widget may keep resident; more is handed back to Windows at once.
+const KEEP_RESIDENT: usize = 700 * 1024;
+const MEMORY_LOOK: std::time::Duration = std::time::Duration::from_millis(10);
 const CHARGE_FRAME_MS: u32 = 40;
 /// Length of the show / hide animation of the connection badges.
 const BADGE_MS: f32 = 220.0;
@@ -923,7 +924,26 @@ fn save_layout(key: &str, lay: &Layout) {
 /// Windows 11 taskbar icons are centred (Settings > Personalization > Taskbar > Taskbar
 /// behaviors > Taskbar alignment; centred unless set to left).
 fn taskbar_centred() -> bool {
-    batteryhub::util::reg_get_dword(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAl").is_none_or(|v| v != 0)
+    thread_local!(static SEEN: LastSeen = const { Cell::new(None) });
+    recently(&SEEN, || batteryhub::util::reg_get_dword(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarAl").is_none_or(|v| v != 0))
+}
+
+/// A taskbar setting and when it was read.
+type LastSeen = Cell<Option<(Instant, bool)>>;
+/// Shorter than the placement tick, so every tick reads anew.
+const SEEN_FRESH: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// The placement tick asks for the taskbar's settings several times over (a registry read, or a
+/// question to Explorer): read once, then answered from `cell` for SEEN_FRESH.
+fn recently(cell: &'static std::thread::LocalKey<LastSeen>, read: impl FnOnce() -> bool) -> bool {
+    if let Some((at, value)) = cell.get()
+        && at.elapsed() < SEEN_FRESH
+    {
+        return value;
+    }
+    let value = read();
+    cell.set(Some((Instant::now(), value)));
+    value
 }
 
 /// Start of the charging animation's clock.
@@ -1243,6 +1263,20 @@ fn forget_masks() {
 /// `text` in `font` as coverage values.
 fn mask(text: &str, font: HFONT, dark_on_light: bool) -> Mask {
     cached_mask((font.0 as isize, dark_on_light, text.into()), || draw_mask(text, font, dark_on_light))
+}
+
+fn card_age_mask(text: &str, font: HFONT, light: bool, room: i32) -> Option<Mask> {
+    if room <= 0 {
+        return None;
+    }
+    let full = mask(text, font, light);
+    if full.w <= room {
+        return Some(full);
+    }
+    text.char_indices().rev().find_map(|(end, _)| {
+        let clipped = mask(&format!("{}…", text[..end].trim_end()), font, light);
+        (clipped.w <= room).then_some(clipped)
+    })
 }
 
 fn draw_mask(text: &str, font: HFONT, dark_on_light: bool) -> Mask {
@@ -2330,7 +2364,7 @@ impl App {
         let (taskbar, popup, hides) = (self.taskbar, self.strip_popup, taskbar_autohides());
         let child = |bar: HWND| (if bar == taskbar { !popup } else { hides }) && !segmented(bar);
         for (bar, strip) in std::mem::take(&mut self.sensor_strips) {
-            if bars.contains(&bar) && strip_on(bar, strip, child(bar)) {
+            if bars.contains(&bar) && (strip_on(bar, strip, child(bar)) || (strip_on(bar, strip, true) && slid_away(bar))) {
                 self.sensor_strips.push((bar, strip));
             } else {
                 self.drop_sensor_strip(strip);
@@ -3090,8 +3124,8 @@ impl App {
     fn sync_ring_charge_timer(&self) {
         unsafe {
             if self.ring_charge_animating() || self.levels_changing() {
-                // Half the frames when only the sensors move: they do so every two seconds.
-                let ms = if self.only_sensors_moving() { 30 } else { 15 };
+                // A third of the frames when only the sensors move: they do so every two seconds.
+                let ms = if self.only_sensors_moving() { 45 } else { 15 };
                 SetTimer(Some(self.main), TIMER_RING_CHARGE, ms, None);
             } else {
                 let _ = KillTimer(Some(self.main), TIMER_RING_CHARGE);
@@ -3943,7 +3977,7 @@ impl App {
         // late and lingered (#901, PR #902).
         let hides = taskbar_autohides();
         let child = |bar: HWND| hides && !segmented(bar);
-        let usable = |bar: HWND, strip: HWND| strip_on(bar, strip, child(bar));
+        let usable = |bar: HWND, strip: HWND| strip_on(bar, strip, child(bar)) || (strip_on(bar, strip, true) && slid_away(bar));
         let create = |bar: HWND| if child(bar) { create_strip(bar) } else { create_copy(bar) };
         let mut keep = Vec::new();
         for (bar, strip) in std::mem::take(&mut self.mirrors) {
@@ -4130,6 +4164,10 @@ impl App {
         let was = unsafe { IsWindowVisible(strip).as_bool() };
         if was && MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
             return true; // its menu is open: never pop it out now
+        }
+        // Shown on a taskbar that is hidden or sliding: it stays as it is (see slid_away).
+        if is_child(strip) && unsafe { GetWindowLongW(strip, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 } && slid_away(bar) {
+            return false;
         }
         let pending = self.place_mirror(bar, strip);
         let out = std::mem::take(&mut *self.pop_out.borrow_mut());
@@ -4912,7 +4950,7 @@ impl App {
 
     /// What the card of `d` shows: when this changes, the card is drawn again. The minute is part
     /// of it, so the chart's time axis moves on while the mouse rests on a device.
-    fn card_signature(&self, d: &DeviceStatus) -> u64 {
+    fn card_signature(&self, d: &DeviceStatus, now: u64, age: Option<&str>) -> u64 {
         let h = self.history.points(&d.key);
         let last = self.history.latest(&d.key).map(|p| (p.t, p.level, p.flags));
         let text = format!(
@@ -4930,7 +4968,7 @@ impl App {
             self.scale().to_bits(),
             last,
             h.len(),
-            batteryhub::history::now_secs() / 60,
+            now / 60,
             self.card_scrub.as_ref().filter(|(k, _)| *k == d.key).map(|(_, t)| t),
             d.buds,
             d.dock_percent,
@@ -4938,24 +4976,28 @@ impl App {
             ["#L", "#R"].map(|side| self.history.latest(&format!("{}{side}", d.key)).map(|p| (p.t, p.level, p.flags)))
         );
         let reading = if d.is_system() { self.sensor_seq } else { 0 };
-        batteryhub::util::fnv1a(&format!("{text}|{reading}")) as u64
+        batteryhub::util::fnv1a(&format!("{text}|{reading}|{age:?}")) as u64
     }
 
     /// The card's content for `d`: from the cache when nothing changed, else drawn again.
-    fn card_content(&mut self, d: &DeviceStatus) -> Rc<CardContent> {
-        let sig = self.card_signature(d);
+    fn card_content(&mut self, d: &DeviceStatus) -> (Rc<CardContent>, Option<u32>) {
+        let now = batteryhub::history::now_secs();
+        let measured = d.measured_at.map(|at| card_measurement_age(at, now));
+        let age = measured.as_ref().map(|(label, _)| label.as_str());
+        let next = measured.as_ref().map(|(_, next)| *next);
+        let sig = self.card_signature(d, now, age);
         if let Some(c) = self.card_cache.iter().find(|c| c.key == d.key && c.sig == sig) {
-            return c.clone();
+            return (c.clone(), next);
         }
         let t0 = Instant::now();
-        let (w, h, px) = self.render_card(d);
+        let (w, h, px) = self.render_card(d, now, age);
         prof::add(&prof::RENDERS, 1);
         prof::add(&prof::RENDER_US, t0.elapsed().as_micros() as u64);
         let c = Rc::new(CardContent { sig, key: d.key.clone(), w, h, px, half: std::cell::OnceCell::new() });
         self.card_cache.retain(|o| o.key != d.key);
         self.card_cache.insert(0, c.clone());
         self.card_cache.truncate(2);
-        c
+        (c, next)
     }
 
     /// A sensor's card: the load now, the memory behind it (RAM) or the temperature (CPU), and
@@ -5029,7 +5071,7 @@ impl App {
     /// Draws the content of the card for one device (name, level, bar, connection, last 24
     /// hours) on a transparent canvas; the rounded background is drawn per frame, so it can
     /// glide and stretch from one device's card to the next.
-    fn render_card(&mut self, d: &DeviceStatus) -> (i32, i32, Vec<u32>) {
+    fn render_card(&mut self, d: &DeviceStatus, now: u64, age: Option<&str>) -> (i32, i32, Vec<u32>) {
         self.ensure_fonts();
         if d.is_system() {
             return self.render_sensor_card(d);
@@ -5120,8 +5162,11 @@ impl App {
             (big, 0)
         };
         cv.draw(&big, pad, y + dy, if low { accent } else { fg }, 255);
+        let age_x = pad + big.w + px(12.0);
+        if let Some(label) = age.and_then(|text| card_age_mask(text, small_f, light, w - pad - age_x)) {
+            cv.draw(&label, age_x, y + dy + (big.h - label.h) / 2, dim, 255);
+        }
         y += px(40.0);
-        let now = batteryhub::history::now_secs();
         let series = self.history.series(&d.key);
         let read_now = d.connected && !d.asleep && d.percent >= 0;
         let st = batteryhub::stats::compute(&series, read_now.then_some((d.percent, d.charging)));
@@ -5360,9 +5405,14 @@ impl App {
         if self.card.0.is_null() {
             return;
         }
-        let content = self.card_content(&d);
+        let (content, next) = self.card_content(&d);
         let (w, h) = (content.w, content.h);
         unsafe {
+            if let Some(seconds) = next {
+                SetTimer(Some(self.main), TIMER_CARD_AGE, seconds * 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.main), TIMER_CARD_AGE);
+            }
             let mut rc = RECT::default();
             let _ = GetWindowRect(strip, &mut rc);
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -5514,7 +5564,6 @@ impl App {
             }
         } else {
             self.hide_tip();
-            trim_later(self.main, TRIM_AFTER_USE_MS);
         }
     }
 
@@ -5535,7 +5584,6 @@ impl App {
         let since = *self.card_away.get_or_insert_with(Instant::now);
         if since.elapsed().as_millis() >= CARD_AWAY_MS {
             self.hide_tip();
-            trim_later(self.main, TRIM_AFTER_USE_MS);
         }
     }
 
@@ -5577,7 +5625,7 @@ impl App {
         // Draws the card again with (or without) the hour, in place.
         let Some(key) = self.card_anim.content.as_ref().map(|c| c.key.clone()) else { return };
         let Some(d) = self.devices.get(&key).map(|t| t.status.clone()) else { return };
-        let content = self.card_content(&d);
+        let (content, _) = self.card_content(&d);
         if self.card_anim.content.as_ref().is_some_and(|c| c.w == content.w && c.h == content.h) {
             self.card_anim.content = Some(content);
             if self.card_anim.at.is_none() {
@@ -5598,6 +5646,7 @@ impl App {
         self.card_anim.showing = false;
         self.card_anim.at = Some(Instant::now());
         unsafe {
+            let _ = KillTimer(Some(self.main), TIMER_CARD_AGE);
             SetTimer(Some(self.main), TIMER_CARD, 15, None);
         }
     }
@@ -6185,6 +6234,9 @@ impl App {
                 }
                 continue;
             }
+            if s.asleep && s.measured_at.is_none() {
+                s.measured_at = self.devices.get(&s.key).and_then(|t| t.status.measured_at);
+            }
             let reported = std::mem::take(&mut s.name);
             s.name = self.names.get(&s.key).cloned().unwrap_or_else(|| reported.clone());
             // Ring style: a change of power state animates the bolt colour too — green -> blue at
@@ -6209,6 +6261,7 @@ impl App {
         self.schedule_vibration_poll();
         self.show_next_low();
         self.paint();
+        self.refresh_open_card(false);
         self.send_to_dashboards();
     }
 
@@ -6475,6 +6528,7 @@ impl App {
             let before = self.devices.get(&s.key).map(|t| t.status.percent).unwrap_or(-1);
             if before > 5 && self.zero_once.insert(s.key.clone()) {
                 s.percent = before;
+                s.measured_at = self.devices.get(&s.key).and_then(|t| t.status.measured_at);
             } else {
                 self.zero_once.remove(&s.key);
             }
@@ -6928,21 +6982,21 @@ impl App {
         if first {
             self.sync_sensor_strips();
         }
-        self.refresh_sensor_card();
+        self.refresh_open_card(true);
     }
 
-    /// An open sensor card shows the new reading.
-    fn refresh_sensor_card(&mut self) {
+    /// Redraws the open card at its current device's position after a read or a change in age.
+    fn refresh_open_card(&mut self, sensor: bool) {
         let Some(key) = self.card_anim.content.as_ref().map(|c| c.key.clone()) else { return };
-        if !self.card_anim.visible || !self.card_anim.showing || !key.starts_with(batteryhub::sysmon::SYS_PREFIX) {
+        if !self.card_anim.visible || !self.card_anim.showing || sensor != key.starts_with(batteryhub::sysmon::SYS_PREFIX) {
             return;
         }
         let strip = self.card_pinned.as_ref().map_or(self.tip_on, |p| p.1);
-        if !self.is_sensor(strip) {
+        if self.is_sensor(strip) != sensor {
             return;
         }
-        let hits = self.view(strip).map(|v| v.hits.clone()).unwrap_or_default();
-        if let Some(&(from, to, i)) = hits.iter().find(|h| self.strip_device(strip, h.2).is_some_and(|d| d.key == key)) {
+        let hit = self.view(strip).and_then(|v| v.hits.iter().find(|h| self.strip_device(strip, h.2).is_some_and(|d| d.key == key)).copied());
+        if let Some((from, to, i)) = hit {
             self.show_card(i, strip, from, to);
         }
     }
@@ -6997,6 +7051,33 @@ fn check_for_updates(main: HWND, silent: bool) {
     batteryhub::window_results::spawn(main, WM_UPDATE_CHECKED, batteryhub::update::check);
 }
 
+fn retry_auto_update(main: HWND) {
+    if AUTO_UPDATE_TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < AUTO_UPDATE_RETRIES {
+        unsafe {
+            SetTimer(Some(main), TIMER_AUTO_UPDATE, AUTO_UPDATE_RETRY_MS, None);
+        }
+    }
+}
+
+/// The exit code of `--update-check`: 0 nothing newer, 2 a newer version, 1 no answer.
+fn update_check_code(check: &batteryhub::update::Check) -> i32 {
+    use batteryhub::update::Check;
+    match check {
+        Check::UpToDate { .. } => 0,
+        Check::Available(_) => 2,
+        Check::Failed(_) => 1,
+    }
+}
+
+/// The automatic check, asked by a process of its own: the network libraries load into this one only
+/// when there is a version to download.
+fn auto_check(main: HWND) {
+    batteryhub::window_results::spawn(main, WM_AUTO_CHECKED, || {
+        let exe = std::env::current_exe().ok()?;
+        std::process::Command::new(exe).arg("--update-check").status().ok()?.code()
+    });
+}
+
 fn message(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     unsafe {
         let _ = SetForegroundWindow(owner);
@@ -7007,14 +7088,11 @@ fn message(owner: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESUL
 fn on_update_checked(main: HWND, check: batteryhub::update::Check) {
     use batteryhub::install::{label_of, version_label};
     use batteryhub::update::Check;
-    trim_later(main, TRIM_AFTER_USE_MS);
     let silent = UPDATE_SILENT.swap(false, std::sync::atomic::Ordering::Relaxed);
     if silent && !matches!(check, Check::Available(_)) {
         UPDATE_BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
-        if matches!(check, Check::Failed(_)) && AUTO_UPDATE_TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < AUTO_UPDATE_RETRIES {
-            unsafe {
-                SetTimer(Some(main), TIMER_AUTO_UPDATE, AUTO_UPDATE_RETRY_MS, None);
-            }
+        if matches!(check, Check::Failed(_)) {
+            retry_auto_update(main);
         }
         return;
     }
@@ -7062,7 +7140,6 @@ fn on_update_checked(main: HWND, check: batteryhub::update::Check) {
 
 fn on_update_downloaded(main: HWND, result: Result<batteryhub::update::Verified, String>) {
     UPDATE_BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
-    trim_later(main, TRIM_AFTER_USE_MS);
     if UPDATE_QUIET.swap(false, std::sync::atomic::Ordering::Relaxed) {
         // No console window and no "Update finished" box afterwards. A failed download or start
         // is not shown either; the next start tries again.
@@ -7105,28 +7182,45 @@ fn open_url(url: &str) {
     }
 }
 
-/// The latest releases (version, page), newest first, for the Help menu. Fetched in the
-/// background at most once an hour (when the menu opens); empty until the first answer.
+/// The Help menu's list of releases in the settings: "version page" per line, newest first.
+const RELEASES_VALUE: &str = "RecentReleases";
+
+/// `--releases`: asks GitHub for the latest releases and stores them.
+fn fetch_releases() {
+    match batteryhub::update::list_releases() {
+        Ok(found) => {
+            let lines: Vec<String> =
+                found.into_iter().filter(|r| !r.prerelease).take(HELP_RELEASES).map(|r| format!("{} {}", r.version, r.page_url)).collect();
+            dbg_log(&format!("recent releases: {} loaded", lines.len()));
+            batteryhub::util::reg_set_string(SETTINGS_KEY, RELEASES_VALUE, &lines.join("\n"));
+        }
+        Err(e) => dbg_log(&format!("recent releases: {e}")),
+    }
+}
+
+/// The stored lines as (version, page); only pages of this repository's releases are taken.
+fn parse_releases(text: &str) -> Vec<(String, String)> {
+    let pages = format!("https://github.com/{}/releases/", batteryhub::update::REPO);
+    text.lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, page)| page.starts_with(&pages))
+        .map(|(version, page)| (version.to_string(), page.to_string()))
+        .collect()
+}
+
+/// The latest releases (version, page), newest first, for the Help menu: the stored list. It is
+/// refreshed at start and at most once an hour (when the menu opens) by a short-lived process, so
+/// the network libraries (about 1 MB of memory) are not loaded into this one for it.
 fn recent_releases() -> Vec<(String, String)> {
-    type Releases = Option<(Instant, Vec<(String, String)>)>;
-    static CACHE: std::sync::Mutex<Releases> = std::sync::Mutex::new(None);
-    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let (list, stale) = match &*CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((at, list)) => (list.clone(), at.elapsed() > std::time::Duration::from_secs(3600) || list.is_empty() && at.elapsed() > std::time::Duration::from_secs(60)),
-        None => (Vec::new(), true),
-    };
-    if stale && !BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        std::thread::spawn(|| {
-            let found = batteryhub::update::list_releases();
-            if let Err(e) = &found {
-                dbg_log(&format!("recent releases: {e}"));
-            }
-            let list: Vec<(String, String)> =
-                found.map(|v| v.into_iter().filter(|r| !r.prerelease).take(HELP_RELEASES).map(|r| (r.version, r.page_url)).collect()).unwrap_or_default();
-            dbg_log(&format!("recent releases: {} loaded", list.len()));
-            *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), list));
-            BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
-        });
+    static ASKED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let list = parse_releases(&batteryhub::util::reg_get_string(SETTINGS_KEY, RELEASES_VALUE).unwrap_or_default());
+    let again = std::time::Duration::from_secs(if list.is_empty() { 60 } else { 3600 });
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.is_none_or(|at| at.elapsed() > again) {
+        *asked = Some(Instant::now());
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg("--releases").spawn();
+        }
     }
     list
 }
@@ -7153,19 +7247,38 @@ https://github.com/{}/releases",
     }
 }
 
-/// Hands the memory back to Windows `after` ms from now, and from then on every TRIM_EVERY_MS.
-/// Not after every read or check: the pages come back with the next one, which cost processor time
-/// and made the memory in use jump all the time. Every few seconds keeps it low for little of both.
-fn trim_later(main: HWND, after: u32) {
-    unsafe {
-        SetTimer(Some(main), TIMER_TRIM, after, None);
-    }
-}
-
 fn trim_memory() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
+}
+
+/// The private memory resident now ("Memory" in Task Manager); None where Windows does not count it
+/// (before Windows 11 and Windows 10 22H2).
+fn private_resident() -> Option<usize> {
+    let mut m = PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut m).cast(), m.cb) }.as_bool().then_some(m.PrivateWorkingSetSize)
+}
+
+/// Keeps the memory in use low from the first moment, on a thread of its own so that it also does
+/// while the others are busy: whatever a read, a redraw or the start needed goes back to Windows
+/// within a moment (a page used again comes back from its standby list, without the disk). Where the
+/// figure is not counted, everything is handed back every ten seconds.
+fn watch_memory() {
+    let _ = std::thread::Builder::new().name("memory".into()).stack_size(64 * 1024).spawn(|| loop {
+        match private_resident() {
+            Some(bytes) => {
+                if bytes > KEEP_RESIDENT {
+                    trim_memory();
+                }
+                std::thread::sleep(MEMORY_LOOK);
+            }
+            None => {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                trim_memory();
+            }
+        }
+    });
 }
 
 /// Battery refresh interval in minutes (menu choice, default 1 minute).
@@ -7255,6 +7368,26 @@ unsafe extern "system" fn foreground_changed(
         if let Ok(main) = FindWindowW(MAIN_CLASS, None) {
             let _ = PostMessageW(Some(main), WM_FOREGROUND, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+/// `r` reaches outside `screen`.
+fn off_screen(r: RECT, screen: RECT) -> bool {
+    r.left < screen.left || r.top < screen.top || r.right > screen.right || r.bottom > screen.bottom
+}
+
+/// A taskbar that hides itself is hidden or on its way: partly off its monitor. What looks wrong
+/// about it then (its buttons, its region, its room) says nothing about where the widgets belong,
+/// and its child widgets move with it by themselves. Acting on it took the copies on other monitors
+/// away, so they came back after the taskbar had slid up (#901).
+fn slid_away(bar: HWND) -> bool {
+    if !taskbar_autohides() {
+        return false;
+    }
+    unsafe {
+        let mut r = RECT::default();
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetWindowRect(bar, &mut r).is_ok() && GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && off_screen(r, mi.rcMonitor)
     }
 }
 
@@ -7424,7 +7557,7 @@ fn secondary_taskbars() -> Vec<HWND> {
                 break;
             }
             after = Some(h);
-            if !IsWindowVisible(h).as_bool() {
+            if !IsWindowVisible(h).as_bool() && !slid_away(h) {
                 continue;
             }
             let mut r = RECT::default();
@@ -7566,6 +7699,23 @@ fn free_notice() {
 
 const FREE_NOTICE: &str = n_("BatteryHub is free and will always stay free.\n\nNobody should ever pay for it. If you paid someone for BatteryHub, you were scammed: ask them for a refund.\n\nThe only official place to get it is the GitHub page: github.com/ferloom/Wireless-Device-Battery-Monitor\n\nMade with love by ferloom.");
 
+/// The label and seconds until it changes. The units match the dashboard's relative times.
+fn card_measurement_age(at: u64, now: u64) -> (String, u32) {
+    let elapsed = now.saturating_sub(at);
+    if elapsed < 90 {
+        return (tr("just now"), (90 - elapsed) as u32);
+    }
+    let (unit, step) = if elapsed < 3600 {
+        (n_("min"), 60)
+    } else if elapsed < 48 * 3600 {
+        (n_("h"), 3600)
+    } else {
+        (n_("d"), 86_400)
+    };
+    let age = trf("{time} ago", &[("time", &format!("{} {}", elapsed / step, tr(unit)))]);
+    (trf("measured {age}", &[("age", &age)]), (step - elapsed % step) as u32)
+}
+
 /// What the card of a device holds: (battery chart, time left). "Battery only" turns both off.
 fn card_opts(key: &str) -> (bool, bool) {
     if settings::battery_only(SETTINGS_KEY, key) {
@@ -7598,8 +7748,11 @@ fn dbg_log(msg: &str) {
 /// The taskbar is set to hide automatically.
 fn taskbar_autohides() -> bool {
     use windows::Win32::UI::Shell::{ABM_GETSTATE, APPBARDATA, SHAppBarMessage};
-    let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
-    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) & 0x1 != 0 } // ABS_AUTOHIDE
+    thread_local!(static SEEN: LastSeen = const { Cell::new(None) });
+    recently(&SEEN, || {
+        let mut abd = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+        unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) & 0x1 != 0 } // ABS_AUTOHIDE
+    })
 }
 
 /// Window that owns the context menu. A right-click on the widget inside a taskbar gives the menu to
@@ -8052,7 +8205,6 @@ unsafe fn show_menu(from: Option<HWND>) {
             let _ = PostMessageW(Some(main), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
             drop(guard);
-            trim_later(main, TRIM_AFTER_USE_MS);
             // No MOUSEMOVE arrives if the pointer stayed still during the menu: re-arm the strip so
             // it reacts at once instead of looking switched off for a moment.
             with_app(|a| a.after_menu());
@@ -9407,13 +9559,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_CARD => {
-                // Animation frames: no memory trim here (it runs ~60 times a second for 0.15 s).
                 with_app(|a| a.card_step());
                 LRESULT(0)
             }
-            WM_TIMER if wp.0 == TIMER_TRIM => {
-                trim_later(hwnd, TRIM_EVERY_MS);
-                trim_memory();
+            WM_TIMER if wp.0 == TIMER_CARD_AGE => {
+                let _ = KillTimer(Some(hwnd), TIMER_CARD_AGE);
+                with_app(|a| a.refresh_open_card(false));
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -9461,7 +9612,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     }
                     TIMER_AUTO_UPDATE => {
                         let _ = KillTimer(Some(hwnd), TIMER_AUTO_UPDATE);
-                        check_for_updates(hwnd, true);
+                        auto_check(hwnd);
                     }
                     TIMER_BTWATCH => a.start_bluetooth_watch(),
                     _ => a.tick(),
@@ -9476,6 +9627,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 if wp.0 == DBT_DEVICEREMOVECOMPLETE {
                     with_app(|a| a.vibrations.cancel_active());
                 }
+                batteryhub::drivers::bluetooth::forget_paired(); // paired devices are device nodes
                 if refresh_on_change() {
                     SetTimer(Some(hwnd), TIMER_DEVCHANGE, 1500, None);
                 }
@@ -9491,9 +9643,6 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let Some(devices) = batteryhub::window_results::take(hwnd, msg, wp) else { return LRESULT(0) };
                 let ids = QUICK_IDS.with(|q| std::mem::take(&mut *q.borrow_mut()));
                 with_app(|a| a.on_quick_result(devices, &ids));
-                // These checks come every few seconds and take the most memory of what repeats:
-                // handed back right after one, not at some moment just before the next.
-                trim_later(hwnd, TRIM_AFTER_READ_MS);
                 LRESULT(0)
             }
             WM_FOREGROUND => {
@@ -9520,6 +9669,15 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 // Shown outside the timer handler, so the app is not borrowed while the box is open.
                 if let Some(text) = batteryhub::window_results::take::<String>(hwnd, msg, wp) {
                     message(hwnd, &text, MB_OK | MB_ICONINFORMATION);
+                }
+                LRESULT(0)
+            }
+            WM_AUTO_CHECKED => {
+                let Some(code) = batteryhub::window_results::take::<Option<i32>>(hwnd, msg, wp) else { return LRESULT(0) };
+                match code {
+                    Some(0) => {}
+                    Some(2) => check_for_updates(hwnd, true),
+                    _ => retry_auto_update(hwnd),
                 }
                 LRESULT(0)
             }
@@ -9610,7 +9768,10 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_TIMECHANGE => {
                 batteryhub::dashboard::time_zone_changed();
-                with_app(|a| a.card_cache.clear());
+                with_app(|a| {
+                    a.card_cache.clear();
+                    a.refresh_open_card(false);
+                });
                 LRESULT(0)
             }
             WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
@@ -9695,6 +9856,15 @@ fn main() {
             batteryhub::report_window::run_standalone();
             return;
         }
+        // `--releases`: the Help menu's list, fetched in a process that ends right after.
+        if std::env::args().any(|a| a == "--releases") {
+            fetch_releases();
+            return;
+        }
+        // `--update-check`: the automatic check, in a process that ends right after.
+        if std::env::args().any(|a| a == "--update-check") {
+            std::process::exit(update_check_code(&batteryhub::update::check()));
+        }
         // `--listen VID:PID`: diagnostic recording of a device's HID reports (see listen.rs).
         let args: Vec<String> = std::env::args().collect();
         // `--dashboard <tab> <device>` / `--rename <device>`: windows opened from the device menu,
@@ -9726,6 +9896,7 @@ fn main() {
             message(HWND::default(), &format!("{}\n{e}", tr("Could not recover device connections.")), MB_OK | MB_ICONERROR);
             return;
         }
+        watch_memory();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // No text input anywhere: skip loading the IME / text services framework.
         let _ = windows::Win32::UI::Input::Ime::ImmDisableIME(u32::MAX);
@@ -9792,7 +9963,6 @@ fn main() {
         });
         SetTimer(Some(main), TIMER_POLL, refresh_minutes() * 60_000, None);
         SetTimer(Some(main), TIMER_PLACE, 1000, None);
-        trim_later(main, TRIM_AFTER_START_MS);
         // Copies hide over full-screen windows at once, not only at the next placement tick.
         let _ = windows::Win32::UI::Accessibility::SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -9808,8 +9978,8 @@ fn main() {
         if auto_update() {
             SetTimer(Some(main), TIMER_AUTO_UPDATE, AUTO_UPDATE_DELAY_MS, None);
         }
-        // The Help menu's latest releases, loaded in the background now, so they are there the
-        // first time the menu opens (not "Loading...").
+        // The Help menu's latest releases, asked for now, so they are there the first time the
+        // menu opens (not "Loading...").
         let _ = recent_releases();
         // Started by the setup after a new installation: say once that BatteryHub is free (people
         // were found selling it). Its own thread, so the strip keeps working while it is open.
@@ -9842,6 +10012,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_releases() {
+        let page = format!("https://github.com/{}/releases/tag/v2.2", batteryhub::update::REPO);
+        let text = format!("2.2 {page}\n2.1 https://example.com/x\nnonsense\n");
+        assert_eq!(parse_releases(&text), [("2.2".to_string(), page)]);
+        assert!(parse_releases("").is_empty());
+    }
+
+    #[test]
+    fn a_hidden_taskbar_reaches_outside_its_monitor() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let screen = r(-1080, -441, 0, 1479);
+        assert!(!off_screen(r(-1080, 1431, 0, 1479), screen)); // shown
+        assert!(off_screen(r(-1080, 1450, 0, 1498), screen)); // sliding
+        assert!(off_screen(r(-1080, 1477, 0, 1525), screen)); // hidden, 2 px left
+    }
 
     #[test]
     fn hidden_taskbar_edge_is_left_free() {
@@ -9966,6 +10153,49 @@ mod tests {
         assert_eq!(taskbar_tone(&px, true), None);
         assert_eq!(taskbar_tone(&[0; 4], false), None);
         assert_eq!(taskbar_tone(&[], true), None);
+    }
+
+    #[test]
+    fn card_measurement_age_advances_until_a_fresh_reading() {
+        let captured = 1_795_300_000;
+        for (elapsed, text, next) in [
+            (0, "just now", 90),
+            (89, "just now", 1),
+            (90, "measured 1 min ago", 30),
+            (4 * 60 + 5, "measured 4 min ago", 55),
+            (3599, "measured 59 min ago", 1),
+            (3600, "measured 1 h ago", 3600),
+            (2 * 3600, "measured 2 h ago", 3600),
+            (48 * 3600 - 1, "measured 47 h ago", 1),
+            (48 * 3600, "measured 2 d ago", 86_400),
+        ] {
+            assert_eq!(card_measurement_age(captured, captured + elapsed), (text.into(), next));
+        }
+        let awake = captured + 3600;
+        assert_eq!(card_measurement_age(awake, awake), ("just now".into(), 90));
+        assert_eq!(card_measurement_age(captured, captured - 60), ("just now".into(), 90));
+    }
+
+    #[test]
+    fn card_measurement_fits_the_free_space_beside_the_level() {
+        for scale in [1.0, 1.5, 2.0] {
+            let px = |v: f32| (v * scale).round() as i32;
+            let f = Fonts::new(scale);
+            let level = mask("100%", f.card_big, true);
+            let room = px(300.0) - 2 * px(16.0) - level.w - px(12.0);
+            for text in ["измерено 59 мин назад", "vor 59 Min. gemessen"] {
+                let full = mask(text, f.card_small, true);
+                let shown = card_age_mask(text, f.card_small, true, room).unwrap();
+                assert_eq!(shown.w, full.w);
+                assert!(shown.w <= room);
+
+                let narrow = room / 2;
+                let shortened = card_age_mask(text, f.card_small, true, narrow).unwrap();
+                assert!(shortened.w <= narrow);
+                assert!(shortened.w < full.w);
+            }
+            assert!(card_age_mask("just now", f.card_small, true, 0).is_none());
+        }
     }
 
     #[test]

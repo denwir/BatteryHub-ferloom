@@ -12,8 +12,11 @@
 //!            LK  mouse linked               SS  (byte 31) sum of bytes 4..30
 //!
 //! Only this read is sent. The receiver answers for a mouse that is away with its last level, which is
-//! not used: LK tells. Several brands use the receiver. Not tested on hardware by this project.
-use crate::device::{DeviceKind, DeviceStatus, PollContext};
+//! not used: LK tells. Several brands use the receiver. The Red Square Airox SE (G300) was verified on hardware.
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use crate::device::{DeviceKind, DeviceStatus, PollContext, hid_device_present};
 use crate::hid::{HidColl, HidDev};
 
 const VID: u16 = 0x249A;
@@ -22,6 +25,8 @@ const IFACE: i32 = 2;
 const CMD_INFO: u8 = 0x10;
 const LEN: usize = 32;
 const REPLY_MS: u64 = 500;
+
+static LAST: Mutex<BTreeMap<String, DeviceStatus>> = Mutex::new(BTreeMap::new());
 
 /// Usage page and usage of the receiver's vendor collection, and the name when there is nothing better.
 const COLLECTIONS: [(u16, u16, &str); 2] = [
@@ -64,35 +69,64 @@ pub fn parse(r: &[u8]) -> Option<Info> {
     }
 }
 
-fn read(c: &HidColl) -> Option<Info> {
+fn parse_with_name(r: &[u8]) -> Option<(Info, Option<&'static str>)> {
+    let info = parse(r)?;
+    let name = (r[1] == 0 && r[3] >= 4 && &r[4..8] == b"G300").then_some("Red Square Airox SE");
+    Some((info, name))
+}
+
+fn read(c: &HidColl) -> Option<(Info, Option<&'static str>)> {
     let d = HidDev::open(c)?;
-    (0..3).find_map(|_| d.ask(&request(), REPLY_MS, parse))
+    (0..3).find_map(|_| d.ask(&request(), REPLY_MS, parse_with_name))
+}
+
+fn status(info: Info, name: &str) -> DeviceStatus {
+    let base = DeviceStatus {
+        name: name.into(),
+        kind: DeviceKind::Mouse,
+        via: "2.4 GHz receiver".into(),
+        hw: Some((VID, PID)),
+        grace_sec: 1800,
+        ..Default::default()
+    };
+    match info {
+        Info::Battery(percent, charging, full) => DeviceStatus { percent, charging, full, ..base },
+        Info::Away => DeviceStatus { asleep: true, ..base },
+    }
+}
+
+fn keep_last_reading(last: &mut BTreeMap<String, DeviceStatus>, status: &mut DeviceStatus) {
+    if status.asleep {
+        if let Some(previous) = last.get(&status.key) {
+            status.percent = previous.percent;
+            status.measured_at = previous.measured_at;
+            status.name.clone_from(&previous.name);
+        }
+    } else {
+        last.insert(status.key.clone(), status.clone());
+    }
 }
 
 pub fn poll(ctx: &mut PollContext) {
     let name_for = |c: &HidColl| COLLECTIONS.iter().find(|&&(page, usage, _)| c.page() == page && c.usage() == usage).map(|&(_, _, name)| name);
+    let start = ctx.out.len();
     ctx.poll_receivers(
         VID,
         PID,
         "ajazz:5c2f",
         |c| c.iface == IFACE && c.in_len() as usize == LEN + 1 && c.out_len() as usize == LEN + 1 && name_for(c).is_some(),
         |c| {
-            let name = name_for(c)?;
-            let info = read(c)?;
-            let base = DeviceStatus {
-                name: name.into(),
-                kind: DeviceKind::Mouse,
-                via: "2.4 GHz receiver".into(),
-                hw: Some((VID, PID)),
-                grace_sec: 1800,
-                ..Default::default()
-            };
-            Some(match info {
-                Info::Battery(percent, charging, full) => DeviceStatus { percent, charging, full, ..base },
-                Info::Away => DeviceStatus { asleep: true, ..base },
-            })
+            let fallback_name = name_for(c)?;
+            let (info, name) = read(c)?;
+            Some(status(info, name.unwrap_or(fallback_name)))
         },
     );
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // The HID snapshot includes every receiver, even during a quick read of selected hardware.
+    last.retain(|_, previous| hid_device_present(previous));
+    for status in &mut ctx.out[start..] {
+        keep_last_reading(&mut last, status);
+    }
 }
 
 #[cfg(test)]
@@ -111,7 +145,57 @@ mod tests {
     fn captured_reply() {
         let r = reply(0, 0x4B, 1);
         assert_eq!(r[31], 0x49);
-        assert_eq!(parse(&r), Some(Info::Battery(75, false, false)));
+        assert_eq!(parse_with_name(&r), Some((Info::Battery(75, false, false), None)));
+    }
+
+    #[test]
+    fn airox_se_model_reply() {
+        let mut r = [0u8; LEN];
+        r[..15].copy_from_slice(&[0x10, 0x00, 0x01, 0x0B, b'G', b'3', b'0', b'0', 0x84, 0x01, 0x11, 0x01, 0x00, 0x2E, 0x01]);
+        r[31] = 0xA0;
+        assert_eq!(parse_with_name(&r), Some((Info::Battery(46, false, false), Some("Red Square Airox SE"))));
+        r[31] ^= 1;
+        assert_eq!(parse_with_name(&r), None);
+    }
+
+    #[test]
+    fn airox_se_keeps_its_name_and_level_until_it_wakes() {
+        let mut last = BTreeMap::new();
+        let mut read_status = |frame: &[u8], key: &str| {
+            let (info, name) = parse_with_name(frame).unwrap();
+            let mut s = status(info, name.unwrap_or(COLLECTIONS[0].2));
+            s.key = key.into();
+            keep_last_reading(&mut last, &mut s);
+            s
+        };
+        let mut airox = reply(1, 46, 1);
+        airox[4..8].copy_from_slice(b"G300");
+        airox[31] = airox[4..31].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        let mut away = [0; LEN];
+        away[..2].copy_from_slice(&[CMD_INFO, 2]);
+
+        let active = read_status(&airox, "receiver-a");
+        assert_eq!(active.name, "Red Square Airox SE");
+        assert_eq!(active.percent, 46);
+        assert!(!active.asleep && active.charging);
+
+        for frame in [&away[..], &reply(0, 0, 0)[..]] {
+            let asleep = read_status(frame, "receiver-a");
+            assert_eq!(asleep.name, active.name);
+            assert_eq!(asleep.percent, active.percent);
+            assert!(asleep.connected && asleep.asleep && !asleep.charging && !asleep.full);
+        }
+        let other = read_status(&away, "receiver-b");
+        assert_eq!(other.name, COLLECTIONS[0].2);
+        assert_eq!(other.percent, -1);
+
+        airox[13] = 45;
+        airox[31] -= 1;
+        let awake = read_status(&airox, "receiver-a");
+        assert_eq!(awake.name, active.name);
+        assert_eq!(awake.percent, 45);
+        assert!(!awake.asleep);
+        assert_eq!(read_status(&away, "receiver-a").percent, 45);
     }
 
     #[test]

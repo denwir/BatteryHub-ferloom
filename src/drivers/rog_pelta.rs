@@ -164,6 +164,7 @@ pub fn poll(ctx: &mut PollContext) {
         if let Some(o) = ctx.out.iter_mut().find(|o| o.key == key) {
             if s.connected && s.percent >= 0 {
                 *o = DeviceStatus { hw: o.hw, ..s };
+                o.stamp_measurement();
             }
             ctx.claim(VID, pid);
         } else {

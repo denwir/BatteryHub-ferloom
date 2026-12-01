@@ -116,6 +116,9 @@ struct AppleDevice {
 }
 
 fn paired_apple_audio() -> Vec<AppleDevice> {
+    if !super::bluetooth::any_connected() {
+        return vec![]; // only connected ones are shown
+    }
     let Some(set) = DevSet::present(Some("BTHENUM")) else { return vec![] };
     let mut by_container: BTreeMap<String, AppleDevice> = BTreeMap::new();
     for n in set.nodes() {
@@ -158,7 +161,7 @@ const SIDE_KEEP_SECS: u64 = 60;
 const RSSI_SPREAD: i32 = 15;
 
 /// The state of one device from its recent messages (see the module docs).
-fn pick(dev: &AppleDevice) -> Option<Advert> {
+fn pick(dev: &AppleDevice) -> Option<(Advert, Instant)> {
     let max_age = if dev.connected { 300 } else { 90 };
     let min_rssi = if dev.connected { -90 } else { -80 };
     let m = adverts().lock().ok()?;
@@ -176,23 +179,33 @@ fn heard_since(dev: &AppleDevice, since: Instant) -> bool {
 /// (rotating) address, and a bud reports the other one only now and then: the newest message is
 /// the base, and each side (left, right, case) takes its newest known level and charging state
 /// from the last SIDE_KEEP_SECS. Older messages are used only when there is nothing newer.
-fn combine(all: &[Advert], now: Instant) -> Option<Advert> {
+fn combine(all: &[Advert], now: Instant) -> Option<(Advert, Instant)> {
     let age = |a: &Advert| now.saturating_duration_since(a.at).as_secs();
     let recent: Vec<&Advert> = all.iter().filter(|a| age(a) <= SIDE_KEEP_SECS).collect();
     if recent.is_empty() {
-        return all.iter().max_by_key(|a| a.at).copied();
+        return all.iter().max_by_key(|a| a.at).map(|&a| (a, a.at));
     }
     let strongest = recent.iter().map(|a| a.rssi).max()?;
     let near: Vec<&Advert> = recent.into_iter().filter(|a| a.rssi >= strongest - RSSI_SPREAD).collect();
     let mut best = **near.iter().max_by_key(|a| a.at)?;
     if best.single {
-        return Some(best);
+        return Some((best, best.at));
     }
     let newest = |known: fn(&Advert) -> bool| near.iter().filter(|a| !a.single && known(a)).max_by_key(|a| a.at).copied();
-    (best.left, best.left_chg) = newest(|a| a.left >= 0).map_or((-1, false), |a| (a.left, a.left_chg));
-    (best.right, best.right_chg) = newest(|a| a.right >= 0).map_or((-1, false), |a| (a.right, a.right_chg));
-    (best.case, best.case_chg) = newest(|a| a.case >= 0).map_or((-1, false), |a| (a.case, a.case_chg));
-    Some(best)
+    let left = newest(|a| a.left >= 0);
+    let right = newest(|a| a.right >= 0);
+    let case = newest(|a| a.case >= 0);
+    (best.left, best.left_chg) = left.map_or((-1, false), |a| (a.left, a.left_chg));
+    (best.right, best.right_chg) = right.map_or((-1, false), |a| (a.right, a.right_chg));
+    (best.case, best.case_chg) = case.map_or((-1, false), |a| (a.case, a.case_chg));
+    let at = [left.map(|a| (a.left, a.at)), right.map(|a| (a.right, a.at))]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&(level, _)| level)
+        .map(|(_, at)| at)
+        .or_else(|| case.map(|a| a.at))
+        .unwrap_or(best.at);
+    Some((best, at))
 }
 
 fn pct(v: i32) -> String {
@@ -221,7 +234,7 @@ pub fn poll(ctx: &mut PollContext) {
         if d.pid != 0 && !d.connected && used_pid.contains(&d.pid) {
             continue;
         }
-        let Some(a) = pick(d) else { continue };
+        let Some((a, at)) = pick(d) else { continue };
         if d.pid != 0 {
             used_pid.insert(d.pid);
         }
@@ -253,6 +266,7 @@ pub fn poll(ctx: &mut PollContext) {
             let z = |c: bool| if c { "⚡" } else { "" };
             s.detail = format!("L {}{}  R {}{}  case {}{}", pct(a.left), z(a.left_chg), pct(a.right), z(a.right_chg), pct(a.case), z(a.case_chg));
         }
+        s.measured_at = crate::device::measurement_time(at);
         ctx.out.push(s);
     }
 }
@@ -311,14 +325,15 @@ mod tests {
         };
         // Strong but old message: left charging. Newer one: left out of the case, right unknown.
         let v = [at(40, -40, 100, 70, true, false), at(5, -55, 90, -1, false, false)];
-        let a = combine(&v, now).unwrap();
+        let (a, measured_at) = combine(&v, now).unwrap();
         assert_eq!((a.left, a.left_chg, a.right, a.right_chg), (90, false, 70, false));
+        assert_eq!(measured_at, v[0].at);
         // A side not heard for over a minute is no longer shown.
         let v = [at(90, -50, 100, 70, false, false), at(5, -50, 90, -1, false, false)];
-        assert_eq!(combine(&v, now).unwrap().right, -1);
+        assert_eq!(combine(&v, now).unwrap().0.right, -1);
         // Another pair nearby (much weaker) does not mix in.
         let v = [at(2, -45, 80, 80, false, false), at(1, -85, 10, 10, true, true)];
-        let a = combine(&v, now).unwrap();
+        let (a, _) = combine(&v, now).unwrap();
         assert_eq!((a.left, a.right, a.left_chg), (80, 80, false));
     }
 }

@@ -6,12 +6,16 @@
 //!
 //!   request  04 SL SH 1A 03 00 00 55 ...         S = sum of bytes 3.. (LE)
 //!   reply    04 .. .. 1A .. .. .. .. LL PW       LL = level %, PW non-zero on USB power
+//!
+//! The "MX8.3 Dongle" 046A:01DB has the same collection; unconfirmed, so it is listed only when it
+//! gives a level.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
 
 const VID: u16 = 0x046A;
 /// Cable first: both connections are one keyboard.
 const PIDS: [(u16, &str); 2] = [(0x00E3, "USB cable"), (0x00EA, "2.4 GHz receiver")];
+const MX83: u16 = 0x01DB;
 
 pub fn request() -> [u8; 64] {
     let mut r = [0u8; 64];
@@ -30,6 +34,18 @@ pub fn parse(r: &[u8]) -> Option<Option<(i32, bool)>> {
     Some((r[8] <= 100).then(|| (i32::from(r[8]), r[9] != 0)))
 }
 
+fn read(ctx: &PollContext, pid: u16) -> Option<Option<(i32, bool)>> {
+    let colls = ctx.find(VID, pid, |c| c.page() == 0xFF1C && c.usage() == 0x0092 && c.in_len() == 64 && c.out_len() == 64);
+    colls.iter().find_map(|c| {
+        let d = HidDev::open(c)?;
+        d.ask(&request(), 400, parse).or_else(|| d.ask(&request(), 400, parse))
+    })
+}
+
+fn status(key: &str, name: &str, pid: u16, via: &str) -> DeviceStatus {
+    DeviceStatus { key: key.into(), name: name.into(), kind: DeviceKind::Keyboard, via: via.into(), hw: Some((VID, pid)), grace_sec: 1800, ..Default::default() }
+}
+
 pub fn poll(ctx: &mut PollContext) {
     for (pid, via) in PIDS {
         if ctx.is_claimed(VID, pid) {
@@ -39,26 +55,19 @@ pub fn poll(ctx: &mut PollContext) {
             ctx.claim(VID, pid);
             continue;
         }
-        let colls = ctx.find(VID, pid, |c| c.page() == 0xFF1C && c.usage() == 0x0092 && c.in_len() == 64 && c.out_len() == 64);
-        let found = colls.iter().find_map(|c| {
-            let d = HidDev::open(c)?;
-            d.ask(&request(), 400, parse).or_else(|| d.ask(&request(), 400, parse))
-        });
-        let Some(reading) = found else { continue };
-        let base = DeviceStatus {
-            key: "cherry:mx30s".into(),
-            name: "CHERRY MX 3.0S Wireless".into(),
-            kind: DeviceKind::Keyboard,
-            via: via.into(),
-            hw: Some((VID, pid)),
-            grace_sec: 1800,
-            ..Default::default()
-        };
+        let Some(reading) = read(ctx, pid) else { continue };
+        let base = status("cherry:mx30s", "CHERRY MX 3.0S Wireless", pid, via);
         let s = match reading {
             Some((percent, charging)) => DeviceStatus { percent, charging, ..base },
             None => DeviceStatus { asleep: true, ..base },
         };
         ctx.add(s, VID, pid);
+    }
+    if !ctx.is_claimed(VID, MX83)
+        && let Some(Some((percent, charging))) = read(ctx, MX83)
+    {
+        let s = DeviceStatus { percent, charging, ..status("cherry:mx83", "CHERRY MX 8.3", MX83, "2.4 GHz receiver") };
+        ctx.add(s, VID, MX83);
     }
 }
 

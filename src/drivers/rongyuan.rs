@@ -40,7 +40,7 @@ const RECEIVERS: &[u32] = &[
     0x31515040, 0x31515042, 0x31515045, 0x3151504B, 0x3151504E, 0x31515050, 0x31515052, 0x31515055, 0x3151505A, 0x342DE3E0, 0x342DE3E1, 0x342DE3E2, 0x342DE3E6,
     0x342DE3E7, 0x342DE3E8, 0x342DE3F5, 0x342DE3F6, 0x342DE3F7, 0x342DE3FB, 0x342DE3FC, 0x342DE3FD, 0x347AA302, 0x347AA305, 0x374AA205, 0x374AA217, 0x374AA220,
     0x374AA223, 0x374AA226, 0x374AA229, 0x374AA234, 0x374AA237, 0x374AA251, 0x374AA263, 0x374AA268, 0x374AA311, 0x374AA314, 0x374AA319, 0x374AA322, 0x374AA329,
-    0x374AA355, 0x379A1804, 0x379A1807, 0x38A90002, 0x38EE0000, 0x38EE0002, 0x38EE0039, 0x391D1A04, 0x391D1A08, 0x391D1A0E, 0x391D1A13, 0x391D1A25, 0x391D1A2B,
+    0x374AA355, 0x379A1803, 0x379A1804, 0x379A1807, 0x38A90002, 0x38EE0000, 0x38EE0002, 0x38EE0039, 0x391D1A04, 0x391D1A08, 0x391D1A0E, 0x391D1A13, 0x391D1A25, 0x391D1A2B,
     0x391D1A34, 0x391D2017, 0x391D2A05, 0x39AB7000, 0x39AB7003, 0x39AB7006, 0x39AB7007, 0x39AB7008, 0x39AB7009, 0x38EE0004, 0x391D2A07,
 ];
 
@@ -176,7 +176,7 @@ pub fn poll(ctx: &mut PollContext) {
         let product = hid::product_string(c);
         for (keyboard, level) in [(true, kb), (false, ms)] {
             let Some(level) = level else { continue };
-            ctx.out.push(DeviceStatus {
+            ctx.push(DeviceStatus {
                 key: format!("rongyuan:{}:{}:{}", hex4(vid), hex4(pid), if keyboard { "kb" } else { "ms" }),
                 name: name(&product, keyboard),
                 kind: if keyboard { DeviceKind::Keyboard } else { DeviceKind::Mouse },

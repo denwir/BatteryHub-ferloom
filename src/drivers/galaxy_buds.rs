@@ -14,7 +14,7 @@ use crate::device::{Buds, DeviceKind};
 const SERVICE: u128 = 0x2E73A4AD_332D_41FC_90E2_16BEF06523F2;
 const LEGACY: u128 = 0x00001102_0000_1000_8000_00805F9B34FD;
 
-pub(super) const MODEL: Model = Model { matches, read, kind: DeviceKind::Earbuds, every: 60, keep: 300 };
+pub(super) const MODEL: Model = Model { matches, read, kind: DeviceKind::Earbuds, every: super::bt_link::SESSION_EVERY, keep: 660 };
 
 fn matches(d: &Device) -> bool {
     d.name.to_lowercase().contains("galaxy buds") || d.has(SERVICE) || d.has(LEGACY)

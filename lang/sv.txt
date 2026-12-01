@@ -57,6 +57,7 @@ Dec = dec
 Details = Detaljer
 Device = Enhet
 Device information = Enhetsinformation
+measured {age} = uppmätt {age}
 Device key = Enhetsnyckel
 Discharge history = Urladdningshistorik
 Discharge rate = Urladdningstakt

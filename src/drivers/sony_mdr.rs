@@ -22,7 +22,7 @@ const SINGLE: u8 = 0x00;
 const DUAL: u8 = 0x01;
 const CASE: u8 = 0x0A;
 
-pub(super) const MODEL: Model = Model { matches, read, kind: DeviceKind::Headset, every: 60, keep: 300 };
+pub(super) const MODEL: Model = Model { matches, read, kind: DeviceKind::Headset, every: super::bt_link::SESSION_EVERY, keep: 660 };
 
 fn matches(d: &Device) -> bool {
     // Sony's vendor id alone is also on its game pads: the class has to say audio.

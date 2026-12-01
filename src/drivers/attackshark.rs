@@ -84,6 +84,12 @@ pub fn model_name(pid: u16, model: u8) -> &'static str {
         (RECEIVER_8K, 0x74) => "Inphic IN10 MAX",
         (RECEIVER_8K, _) => "Wireless mouse",
         (_, 0x55) => "Attack Shark X11",
+        // BatteryTray's Xenta table, as the original C++ BatteryHub 1.1.3 lists them.
+        (_, 0x07) => "Attack Shark X11 SE",
+        (_, 0xBE) => "Attack Shark X11 Pro",
+        (_, 0x02) => "Attack Shark X8 SE",
+        (_, 0x06) => "Attack Shark X8 Plus",
+        (_, 0x08) => "Attack Shark X8 Pro",
         (_, 0x4E) => "Attack Shark X3 Max",
         (_, 0xE5) => "Attack Shark V3 Pro",
         (_, 0x24) => "Attack Shark V6",

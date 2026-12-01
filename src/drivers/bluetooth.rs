@@ -2,12 +2,13 @@
 //! Service (LE) in a device property, the same value Settings > Bluetooth & devices shows.
 //! Fast Pair earbuds get their left / right / case split from BLE broadcasts.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 use windows::Win32::Devices::DeviceAndDriverInstallation::{CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_PROB, CR_SUCCESS, DN_HAS_PROBLEM};
 use windows::Win32::Devices::Properties::{DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName, DEVPKEY_DeviceContainer_Category};
 
 use super::{baseus, moto_buds};
-use super::sdi::{BT_BATTERY, CLASS_OF_DEVICE, DevSet, IS_CONNECTED, container_of_interface};
+use super::sdi::{BT_BATTERY, CLASS_OF_DEVICE, DevSet, IS_CONNECTED, container_of_interface, node_connected};
 use crate::ble;
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid;
@@ -87,6 +88,7 @@ fn apply_fast_pair(s: &mut DeviceStatus, b: &ble::FastPairBattery) {
     }
     if dis >= 0 || chg >= 0 {
         s.percent = if dis >= 0 { dis } else { chg };
+        s.measured_at = crate::device::measurement_time(b.at);
         s.charging = dis < 0;
     }
     let mut parts = Vec::new();
@@ -102,6 +104,7 @@ struct Found {
     pct: u8,
     name: String,
     connected: bool,
+    measured_at: Option<u64>,
 }
 
 /// A hash of which Bluetooth devices are connected right now. Connecting or disconnecting a
@@ -110,19 +113,46 @@ struct Found {
 pub fn connection_signature() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for e in ["BTHENUM", "BTHLE"] {
-        let Some(set) = DevSet::present(Some(e)) else { continue };
-        for n in set.nodes() {
-            if n.instance_id.starts_with("BTHENUM\\DEV_") || n.instance_id.starts_with("BTHLE\\DEV_") {
-                n.instance_id.hash(&mut h);
-                n.boolean(&IS_CONNECTED).hash(&mut h);
-            }
-        }
+    let mut paired = PAIRED.lock().unwrap_or_else(|e| e.into_inner());
+    for id in paired.get_or_insert_with(paired_devices) {
+        id.hash(&mut h);
+        node_connected(id).hash(&mut h);
     }
     h.finish()
 }
 
+/// Instance ids of the paired Bluetooth devices. Listing them walks every Bluetooth device node,
+/// far more than the comparison needs every few seconds, so it is done again only after Windows
+/// reports that device nodes changed (`forget_paired`).
+static PAIRED: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// Whether a paired Bluetooth device may be connected (one that does not say counts as one). The
+/// Bluetooth drivers look no further otherwise: walking their device nodes was the largest part of a
+/// periodic read.
+pub fn any_connected() -> bool {
+    let mut paired = PAIRED.lock().unwrap_or_else(|e| e.into_inner());
+    paired.get_or_insert_with(paired_devices).iter().any(|id| node_connected(id) != Some(false))
+}
+
+pub fn forget_paired() {
+    *PAIRED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn paired_devices() -> Vec<String> {
+    let mut out = Vec::new();
+    for e in ["BTHENUM", "BTHLE"] {
+        let Some(set) = DevSet::present(Some(e)) else { continue };
+        let ids = set.nodes().into_iter().map(|n| n.instance_id);
+        out.extend(ids.filter(|id| id.starts_with("BTHENUM\\DEV_") || id.starts_with("BTHLE\\DEV_")));
+    }
+    out
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    if !any_connected() {
+        ble::retain_gatt_links(std::iter::empty());
+        return;
+    }
     // Only the Bluetooth enumerators: listing every device node on the system (all classes) was the
     // most expensive part of a periodic read.
     let sets = ["BTHENUM", "BTHLE", "BTHLEDEVICE"].map(|e| DevSet::present(Some(e)));
@@ -198,7 +228,8 @@ pub fn poll(ctx: &mut PollContext) {
         {
             continue; // prefer a live node
         }
-        battery.insert(cid, Found { pct, name: strip_service_suffix(name), connected: conn });
+        // Windows' saved property has no device measurement time.
+        battery.insert(cid, Found { pct, name: strip_service_suffix(name), connected: conn, measured_at: None });
     }
     drop(sets);
     if complete {
@@ -240,11 +271,14 @@ pub fn poll(ctx: &mut PollContext) {
         phones.push((addr, cid, name));
     }
     let addresses: BTreeSet<_> = phones.iter().map(|(addr, _, _)| *addr).collect();
-    let levels: BTreeMap<_, _> = crate::device::bluetooth_reads(addresses.into_iter().collect(), |addr| (addr, ble::read_gatt_battery(addr)))
+    let levels: BTreeMap<_, _> = crate::device::bluetooth_reads(addresses.into_iter().collect(), |addr| {
+        (addr, ble::read_gatt_battery(addr).map(|pct| (pct, crate::history::now_secs())))
+    })
         .into_iter().collect();
     for (addr, cid, name) in phones {
-        if let Some(&Some(pct)) = levels.get(&addr) {
-            battery.insert(cid.clone(), Found { pct, name: strip_service_suffix(name.clone()), connected: true });
+        if let Some(&Some((pct, measured_at))) = levels.get(&addr) {
+            battery
+                .insert(cid.clone(), Found { pct, name: strip_service_suffix(name.clone()), connected: true, measured_at: Some(measured_at) });
         }
     }
 
@@ -270,6 +304,7 @@ pub fn poll(ctx: &mut PollContext) {
         }
         s.via = "Bluetooth".into();
         s.percent = found.map(|f| f.pct as i32).unwrap_or(-1);
+        s.measured_at = found.and_then(|f| f.measured_at);
         s.kind = container_cod.get(cid).map(|&c| kind_from_class_of_device(c)).unwrap_or_default();
         if s.kind == DeviceKind::Other
             && let Some(cat) = container_cat.get(cid)
@@ -314,6 +349,8 @@ pub fn poll(ctx: &mut PollContext) {
             && let Some(reading) = phone_link::reading(&s.name)
         {
             s.percent = reading.percent;
+            // Phone Link exposes the cache file's write time, not the phone's measurement time.
+            s.measured_at = None;
             s.charging = reading.charging;
             s.detail = reading.detail;
         }

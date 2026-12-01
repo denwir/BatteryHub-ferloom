@@ -10,6 +10,13 @@
 //!   reply    02 04 04 00 21 01 ... [18] = level %
 //!
 //! The answer has no charging flag. Only this query is written. Not confirmed on hardware here.
+//!
+//! Ultimate 3C+ on its receiver (2DC8:2069), vendor collection FFA0:0001: the packet 8BitDo's Ultimate
+//! Software V2 sends, found and checked against the Bluetooth level by highemissions (#911). While
+//! the pad is off the receiver comes back as another id (207D), so nothing is asked then.
+//!
+//!   request  81 85 C0 00 ...
+//!   reply    02 05|04 .. .. C0 .. 2E (payload length) .. [21] = level %
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
 use crate::util::{Deadline, hex4};
@@ -83,8 +90,69 @@ fn poll_dinput(ctx: &mut PollContext) {
     }
 }
 
+const ULTIMATE_3C_PLUS: u16 = 0x2069;
+const REQUEST_3C: [u8; 3] = [0x81, 0x85, 0xC0];
+
+/// The level in the Ultimate 3C+'s reply (report id included).
+pub fn parse_3c(r: &[u8]) -> Option<i32> {
+    (r.len() > 21 && r[0] == 0x02 && matches!(r[1], 0x04 | 0x05) && r[4] == 0xC0 && r[6] == 0x2E && (1..=100).contains(&r[21])).then(|| i32::from(r[21]))
+}
+
+fn poll_3c(ctx: &mut PollContext) {
+    if ctx.is_claimed(VID, ULTIMATE_3C_PLUS) {
+        return;
+    }
+    let colls = ctx.find(VID, ULTIMATE_3C_PLUS, |c| c.page() == 0xFFA0 && c.usage() == 0x0001 && c.in_len() as usize == LEN && c.out_len() as usize == LEN);
+    let Some(d) = colls.first().and_then(HidDev::open) else { return };
+    let Some(percent) = d.ask(&REQUEST_3C, REPLY_MS, parse_3c).or_else(|| d.ask(&REQUEST_3C, REPLY_MS, parse_3c)) else { return };
+    let s = DeviceStatus {
+        key: "8bitdo:2069".into(),
+        name: "8BitDo Ultimate 3C+".into(),
+        kind: DeviceKind::Gamepad,
+        via: "2.4 GHz receiver".into(),
+        percent,
+        hw: Some((VID, ULTIMATE_3C_PLUS)),
+        grace_sec: 600,
+        ..Default::default()
+    };
+    ctx.add(s, VID, ULTIMATE_3C_PLUS);
+}
+
+/// "Ultimate Wireless / Pro 2 wired" (Linux xpad's name): the Ultimate 2's read on its vendor
+/// channel (the original C++ BatteryHub 1.1.3; not tried on hardware). Listed only when it answers.
+const ULTIMATE_WIRED: u16 = 0x3106;
+
+fn poll_3106(ctx: &mut PollContext) {
+    if ctx.is_claimed(VID, ULTIMATE_WIRED) {
+        return;
+    }
+    let colls = ctx.find(VID, ULTIMATE_WIRED, |c| {
+        matches!(c.page(), 0xFF7A | 0xFFA0) && c.usage() == 0x0001 && c.in_len() as usize >= LEN && c.out_len() as usize >= LEN
+    });
+    let Some((c, percent)) = colls.iter().find_map(|c| HidDev::open(c)?.ask(&REQUEST, REPLY_MS, parse).map(|p| (c, p))) else { return };
+    let product = crate::hid::product_string(c);
+    let name = match product.trim() {
+        "" => "8BitDo controller".to_string(),
+        p if p.to_lowercase().starts_with("8bitdo") => p.to_string(),
+        p => format!("8BitDo {p}"),
+    };
+    let s = DeviceStatus {
+        key: "8bitdo:3106".into(),
+        name,
+        kind: DeviceKind::Gamepad,
+        via: "USB cable".into(),
+        percent,
+        hw: Some((VID, ULTIMATE_WIRED)),
+        grace_sec: 600,
+        ..Default::default()
+    };
+    ctx.add(s, VID, ULTIMATE_WIRED);
+}
+
 pub fn poll(ctx: &mut PollContext) {
     poll_dinput(ctx);
+    poll_3c(ctx);
+    poll_3106(ctx);
     if ctx.is_claimed(VID, PID) {
         return;
     }
@@ -124,6 +192,18 @@ mod tests {
         r[14] = 50;
         r[0] = 0x03;
         assert_eq!(parse_dinput(&r, 0x310A), None);
+    }
+
+    #[test]
+    fn ultimate_3c_plus_reply() {
+        // The start of the reply in #911: 98 %.
+        let mut r = [0u8; LEN];
+        r[..24].copy_from_slice(&[0x02, 0x05, 0, 0, 0xC0, 0, 0x2E, 0, 0x38, 0x3D, 0x2E, 0, 0, 0, 0, 0, 0, 0, 0x66, 0x20, 0, 0x62, 0x64, 0]);
+        assert_eq!(parse_3c(&r), Some(98));
+        r[1] = 0x06;
+        assert_eq!(parse_3c(&r), None);
+        r[..3].copy_from_slice(&REQUEST_3C); // the request read back
+        assert_eq!(parse_3c(&r), None);
     }
 
     #[test]

@@ -13,8 +13,10 @@
 //! by CouchTurtle/sc2-research and eva-val/steambattery and confirmed on hardware in HaloBattery
 //! #157). A quiet slot gets a short listen; a slot with a live controller is listened to for up
 //! to 5 s, twice the cadence, and the read stops as soon as the battery report or a disconnect
-//! arrives. The last level is kept, dimmed, while the puck is there. The older 2015 Steam
-//! Controller dongle (1142) speaks a different protocol and is not covered.
+//! arrives. A controller that is on streams reports, so a slot that went quiet is disconnected:
+//! it leaves the taskbar unless the user keeps it there (it stayed, dimmed, whatever the setting,
+//! when the disconnect report fell between two reads). The older 2015 Steam Controller dongle
+//! (1142) speaks a different protocol and is not covered.
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -50,10 +52,11 @@ const BATTERY_WINDOW_MS: u32 = 5000;
 const MAX_REPORTS: usize = 4096;
 const GRACE_SEC: u32 = 1800;
 
-/// Slot key -> (level, charging, full), kept between polls.
-static LAST: Mutex<Option<HashMap<String, (i32, bool, bool)>>> = Mutex::new(None);
+/// (Level, charging, full) and when the report arrived.
+type TimedBattery = ((i32, bool, bool), u64);
+static LAST: Mutex<Option<HashMap<String, TimedBattery>>> = Mutex::new(None);
 
-fn last_map() -> std::sync::MutexGuard<'static, Option<HashMap<String, (i32, bool, bool)>>> {
+fn last_map() -> std::sync::MutexGuard<'static, Option<HashMap<String, TimedBattery>>> {
     LAST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -93,7 +96,7 @@ pub fn pick<'a>(colls: &'a [HidColl], pid: u16, iface: i32) -> Option<&'a HidCol
 
 #[derive(Clone, Copy, Default)]
 struct Reading {
-    battery: Option<(i32, bool, bool)>,
+    battery: Option<TimedBattery>,
     state: bool,
     wireless: Option<u8>,
 }
@@ -117,7 +120,7 @@ fn listen(c: &HidColl, wait_battery: bool) -> Option<Reading> {
         match frame.first().copied() {
             Some(REPORT_BATTERY) => {
                 if let Some(v) = decode_battery(&frame) {
-                    r.battery = Some(v);
+                    r.battery = Some((v, crate::history::now_secs()));
                     break;
                 }
             }
@@ -134,7 +137,7 @@ fn listen(c: &HidColl, wait_battery: bool) -> Option<Reading> {
 
 /// One device entry for a slot, from this read and the value kept from earlier reads.
 /// None means there is nothing to show yet.
-fn status(key: &str, pid: u16, r: &Reading, last: Option<(i32, bool, bool)>) -> Option<DeviceStatus> {
+fn status(key: &str, pid: u16, r: &Reading, last: Option<TimedBattery>) -> Option<DeviceStatus> {
     let base = DeviceStatus {
         key: key.into(),
         name: "Steam Controller".into(),
@@ -149,17 +152,17 @@ fn status(key: &str, pid: u16, r: &Reading, last: Option<(i32, bool, bool)>) -> 
     }
     let active = r.state || r.wireless == Some(WIRELESS_CONNECTED) || r.battery.is_some();
     if !active {
-        // The puck is still plugged in: keep the last value dimmed, without a timer.
-        let Some((level, _, _)) = last else { return None };
-        return Some(DeviceStatus { percent: level, asleep: true, ..base });
+        // Quiet: switched off. "Keep on the taskbar when disconnected" decides whether it stays.
+        let ((level, _, _), at) = last?;
+        return Some(DeviceStatus { percent: level, measured_at: Some(at), connected: false, ..base });
     }
-    let Some((level, charging, full)) = r.battery.or(last) else {
+    let Some(((level, charging, full), at)) = r.battery.or(last) else {
         return Some(DeviceStatus {
             level_text: crate::i18n::tr("waiting for battery level"),
             ..base
         });
     };
-    Some(DeviceStatus { percent: level, charging, full, ..base })
+    Some(DeviceStatus { percent: level, measured_at: Some(at), charging, full, ..base })
 }
 
 fn poll_inner(ctx: &mut PollContext, full: bool) {
@@ -190,7 +193,7 @@ fn poll_inner(ctx: &mut PollContext, full: bool) {
         let Some(r) = listen(&c, full) else {
             // Another app may hold the collection (Steam itself). Keep what we already know.
             if let Some(s) = status(&key, pid, &Reading::default(), last) {
-                ctx.add(s, VID, pid);
+                ctx.add(DeviceStatus { connected: true, asleep: true, ..s }, VID, pid);
             }
             continue;
         };
@@ -282,16 +285,17 @@ mod tests {
 
     #[test]
     fn status_from_a_live_controller() {
-        let r = Reading { battery: Some((95, false, false)), state: true, wireless: None };
+        let r = Reading { battery: Some(((95, false, false), 100)), state: true, wireless: None };
         let s = status("steam:1304:2", PROTEUS, &r, None).unwrap();
         assert_eq!((s.key.as_str(), s.percent, s.charging, s.full, s.connected, s.asleep), ("steam:1304:2", 95, false, false, true, false));
         assert_eq!(s.kind, DeviceKind::Gamepad);
         assert_eq!(s.hw, Some((VID, PROTEUS)));
         assert_eq!(s.via, "2.4 GHz receiver");
+        assert_eq!(s.measured_at, Some(100));
     }
 
     #[test]
-    fn status_without_a_level_waits_and_quiet_slot_keeps_it_dimmed() {
+    fn status_without_a_level_waits_and_a_quiet_slot_is_disconnected() {
         let live = Reading { state: true, ..Reading::default() };
         let s = status("steam:1304:2", PROTEUS, &live, None).unwrap();
         assert_eq!(s.percent, -1);
@@ -299,22 +303,23 @@ mod tests {
         assert!(s.connected && !s.asleep);
 
         let quiet = Reading::default();
-        let s = status("steam:1304:2", PROTEUS, &quiet, Some((80, true, false))).unwrap();
-        assert_eq!((s.percent, s.asleep, s.charging, s.connected), (80, true, false, true));
+        let s = status("steam:1304:2", PROTEUS, &quiet, Some(((80, true, false), 100))).unwrap();
+        assert_eq!((s.percent, s.asleep, s.charging, s.connected), (80, false, false, false));
+        assert_eq!(s.measured_at, Some(100));
 
         assert!(status("steam:1304:2", PROTEUS, &quiet, None).is_none());
     }
 
     #[test]
     fn disconnect_removes_the_icon() {
-        let r = Reading { battery: Some((80, false, false)), wireless: Some(WIRELESS_DISCONNECTED), ..Reading::default() };
-        let s = status("steam:1304:2", PROTEUS, &r, Some((80, false, false))).unwrap();
+        let r = Reading { battery: Some(((80, false, false), 101)), wireless: Some(WIRELESS_DISCONNECTED), ..Reading::default() };
+        let s = status("steam:1304:2", PROTEUS, &r, Some(((80, false, false), 100))).unwrap();
         assert!(!s.connected);
     }
 
     #[test]
     fn charging_done_is_full() {
-        let r = Reading { battery: Some((100, true, true)), wireless: Some(WIRELESS_CONNECTED), ..Reading::default() };
+        let r = Reading { battery: Some(((100, true, true), 100)), wireless: Some(WIRELESS_CONNECTED), ..Reading::default() };
         let s = status("steam:1304:2", PROTEUS, &r, None).unwrap();
         assert!(s.is_full());
     }

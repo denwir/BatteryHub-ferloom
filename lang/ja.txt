@@ -57,6 +57,7 @@ Dec = 12月
 Details = 詳細
 Device = デバイス
 Device information = デバイス情報
+measured {age} = {age}に測定
 Device key = デバイス キー
 Discharge history = 放電履歴
 Discharge rate = 放電速度

@@ -9,14 +9,17 @@
 //!   request  55 65 01 00 ...
 //!   reply    55 65 LL SS ...     LL = level in percent, SS = status
 //!
-//! Status 00 was measured on the cable (charging), 02 on battery (HaloBattery), 1A is a headset
-//! that is off (MyFinder, engine/providers/mchose_headset.py); anything else is shown as not
+//! Status 00 was measured on the cable (charging), 02 on battery (HaloBattery), 03 is charging and 04
+//! full (the original C++ BatteryHub 1.1.3), 1A is a headset that is off (MyFinder,
+//! engine/providers/mchose_headset.py), as is the reply 55 0A; anything else is shown as not
 //! charging. Only this id and only its 64/64-byte vendor collections are written to, FF90 first.
-//! No reply means the headset is off or out of range (the receiver stays enumerated). MyFinder
+//! A query without a reply is sent once more (unless the read before had none either); still none,
+//! and the last level stays for a while. MyFinder
 //! also reports that M HUB reads no battery with receiver firmware below 0008.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::Deadline;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const VID: u16 = 0x291D;
 const PID: u16 = 0x385D;
@@ -28,6 +31,8 @@ const REPLY_MS: u64 = 1000;
 const BATTERY_PAGE: u16 = 0xFF90;
 /// Status byte of a headset that is switched off.
 const STATUS_OFF: u8 = 0x1A;
+/// `55 0A`: the same, as its own reply.
+const HEADSET_OFF: u8 = 0x0A;
 
 pub fn request() -> [u8; LEN] {
     let mut r = [0u8; LEN];
@@ -35,24 +40,43 @@ pub fn request() -> [u8; LEN] {
     r
 }
 
-/// Some((level, charging)) from a reply (report id included).
-pub fn parse(r: &[u8]) -> Option<(i32, bool)> {
-    (r.len() >= 4 && r[0] == REPORT && r[1] == CMD_BATTERY && r[2] <= 100 && r[3] != STATUS_OFF).then(|| (r[2] as i32, r[3] == 0x00))
+#[derive(Debug, PartialEq)]
+pub enum Reply {
+    /// level, charging, full
+    Level(i32, bool, bool),
+    Off,
 }
 
-fn read(c: &HidColl) -> Option<(i32, bool)> {
-    let d = HidDev::open(c)?;
-    d.flush();
-    if !d.write(&request()) {
-        return None;
-    }
-    let end = Deadline::in_ms(REPLY_MS);
-    while !end.passed() {
-        if let Some(v) = d.read(end.left_ms()).and_then(|r| parse(&r)) {
-            return Some(v);
+/// A reply (report id included).
+pub fn parse(r: &[u8]) -> Option<Reply> {
+    match *r {
+        [REPORT, HEADSET_OFF, ..] | [REPORT, CMD_BATTERY, _, STATUS_OFF, ..] => Some(Reply::Off),
+        [REPORT, CMD_BATTERY, level @ 0..=100, status, ..] => {
+            Some(Reply::Level(i32::from(level), matches!(status, 0x00 | 0x03), status == 0x04))
         }
+        _ => None,
     }
-    None
+}
+
+/// Whether the last read got a reply: only then is a second query worth another second of waiting.
+static ANSWERED: AtomicBool = AtomicBool::new(true);
+
+fn read(c: &HidColl, tries: u32) -> Option<Reply> {
+    let d = HidDev::open(c)?;
+    // The dongle sometimes lets a query go unanswered: asked once more.
+    (0..tries).find_map(|_| {
+        d.flush();
+        if !d.write(&request()) {
+            return None;
+        }
+        let end = Deadline::in_ms(REPLY_MS);
+        while !end.passed() {
+            if let Some(v) = d.read(end.left_ms()).and_then(|r| parse(&r)) {
+                return Some(v);
+            }
+        }
+        None
+    })
 }
 
 pub fn poll(ctx: &mut PollContext) {
@@ -70,13 +94,18 @@ pub fn poll(ctx: &mut PollContext) {
         kind: DeviceKind::Headset,
         via: "2.4 GHz receiver".into(),
         hw: Some((VID, PID)),
+        grace_sec: 600,
         ..Default::default()
     };
-    let s = match colls.iter().find_map(read) {
-        Some((level, charging)) => DeviceStatus { percent: level, charging, ..base },
-        None => DeviceStatus { connected: false, ..base },
-    };
-    ctx.add(s, VID, PID);
+    let tries = if ANSWERED.load(Ordering::Relaxed) { 2 } else { 1 };
+    let reply = colls.iter().find_map(|c| read(c, tries));
+    ANSWERED.store(reply.is_some(), Ordering::Relaxed);
+    match reply {
+        Some(Reply::Level(percent, charging, full)) => ctx.add(DeviceStatus { percent, charging, full, ..base }, VID, PID),
+        Some(Reply::Off) => ctx.add(DeviceStatus { connected: false, ..base }, VID, PID),
+        // No answer at all: the app keeps the last level, dimmed, for the grace time.
+        None => ctx.claim(VID, PID),
+    }
 }
 
 #[cfg(test)]
@@ -92,9 +121,12 @@ mod tests {
 
     #[test]
     fn replies() {
-        assert_eq!(parse(&[0x55, 0x65, 60, 0x00, 0x00]), Some((60, true))); // on the cable
-        assert_eq!(parse(&[0x55, 0x65, 20, 0x02, 0x00]), Some((20, false))); // on battery
-        assert_eq!(parse(&[0x55, 0x65, 20, 0x1A, 0x00]), None); // switched off
+        assert_eq!(parse(&[0x55, 0x65, 60, 0x00, 0x00]), Some(Reply::Level(60, true, false))); // on the cable
+        assert_eq!(parse(&[0x55, 0x65, 20, 0x02, 0x00]), Some(Reply::Level(20, false, false))); // on battery
+        assert_eq!(parse(&[0x55, 0x65, 20, 0x03, 0x00]), Some(Reply::Level(20, true, false)));
+        assert_eq!(parse(&[0x55, 0x65, 100, 0x04, 0x00]), Some(Reply::Level(100, false, true)));
+        assert_eq!(parse(&[0x55, 0x65, 20, 0x1A, 0x00]), Some(Reply::Off)); // switched off
+        assert_eq!(parse(&[0x55, 0x0A, 0x00, 0x00]), Some(Reply::Off));
         assert_eq!(parse(&[0x55, 0x11, 3, 0x00]), None); // EQ-mode reply
         assert_eq!(parse(&[0x55, 0x65, 120, 0x02]), None);
         assert_eq!(parse(&[0x56, 0x65, 50, 0x02]), None);

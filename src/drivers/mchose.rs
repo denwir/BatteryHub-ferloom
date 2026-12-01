@@ -45,6 +45,8 @@ const MCHOSE_FIELDS: [u16; 2] = [VID, VID_REALTEK];
 const A5_ULTRA: (u16, u16) = (0x0BDA, 0x4762);
 const A5_ULTRA_NAMES: [&str; 2] = ["a5 ultra", "mchose a5 ultra"];
 const A5_ULTRA_FIELDS: [u16; 2] = [0x0001, 0x0BDA];
+/// The AX5 Pro Max's receiver on the same shared id, by its product string (#918).
+const AX5_NAME: &str = "ax5 promax";
 /// Feature reports, in the order they are tried.
 const REPORTS: [u8; 2] = [0x12, 0x11];
 const CMD_STATUS: u8 = 0x06;
@@ -86,6 +88,21 @@ pub fn decode_a5_ultra(r: &[u8]) -> Option<Status> {
     Some(if matches!(status, Status::Reading(0, ..)) { Status::Asleep } else { status })
 }
 
+/// The AX5 Pro Max's reply, taken as M HUB takes it on this id (battery-hub, mchose-mouse.js:
+/// report 11, the echoed command, level and charge state). Its id fields are not known, so they are
+/// not checked; level 0 is the receiver without its mouse. Not confirmed on hardware.
+pub fn decode_ax5(r: &[u8]) -> Option<Status> {
+    if r.len() < 13 || r[0] != 0x11 || r[1] != CMD_STATUS ^ 0xFF {
+        return None;
+    }
+    let [flags, level, charge] = [r[10] ^ 0xFF, r[11] ^ 0xFF, r[12] ^ 0xFF];
+    match level {
+        0 => Some(Status::Asleep),
+        1..=100 => Some(Status::Reading(level.into(), charge != 0, flags == 0 && charge != 0)),
+        _ => None,
+    }
+}
+
 /// Like decode, accepting any of `fields` as the payload's vid field.
 pub fn decode_fields(r: &[u8], fields: &[u16]) -> Option<Status> {
     if r.len() < 13 || !REPORTS.contains(&r[0]) || r[1] != CMD_STATUS ^ 0xFF {
@@ -106,7 +123,8 @@ fn query(c: &HidColl, fields: &[u16]) -> Option<Status> {
     let d = HidDev::open_feature_only(c)?;
     let len = c.feat_len() as usize;
     if (c.vid, c.pid) == A5_ULTRA {
-        return query_report(&d, 0x11, len, decode_a5_ultra);
+        let parse = if product(c) == AX5_NAME { decode_ax5 } else { decode_a5_ultra };
+        return query_report(&d, 0x11, len, parse);
     }
     REPORTS.iter().find_map(|&report| query_report(&d, report, len, |r| decode_fields(r, fields)))
 }
@@ -133,6 +151,15 @@ fn query_report(d: &HidDev, report: u8, len: usize, parse: impl Fn(&[u8]) -> Opt
 
 static NEXT_TRY: Mutex<Option<HashMap<(u16, u16), Instant>>> = Mutex::new(None);
 
+/// The product string as the shared id's names are written here.
+fn product(c: &HidColl) -> String {
+    hid::product_string(c).trim().to_lowercase()
+}
+
+fn known_on_shared_id(product: &str) -> bool {
+    A5_ULTRA_NAMES.contains(&product) || product == AX5_NAME
+}
+
 pub fn poll(ctx: &mut PollContext) {
     let mut products: Vec<(u16, u16)> = ctx.products(VID);
     products.extend(REALTEK_PIDS.iter().map(|&p| (VID_REALTEK, p)).filter(|&(v, p)| !ctx.is_claimed(v, p)));
@@ -140,7 +167,7 @@ pub fn poll(ctx: &mut PollContext) {
     for (vid, pid) in products {
         let fields: &[u16] = if vid == VID_REALTEK { &REALTEK_FIELDS } else { &MCHOSE_FIELDS };
         let colls = ctx.find(vid, pid, |c| c.page() == 0xFF01 && c.usage() == 0x0001 && c.feat_len() >= 65);
-        if colls.is_empty() || (vid, pid) == A5_ULTRA && !A5_ULTRA_NAMES.contains(&hid::product_string(&colls[0]).trim().to_lowercase().as_str()) {
+        if colls.is_empty() || (vid, pid) == A5_ULTRA && !known_on_shared_id(&product(&colls[0])) {
             continue;
         }
         let due = {
@@ -250,5 +277,11 @@ mod tests {
         assert_eq!(decode_a5_ultra(&reply(&good)), None); // the long report is not its own
         assert_eq!(decode_a5_ultra(&short(&[0x01, 0x00, 0x00, 0x10, 0, 0, 0, 0, 0x09, 44, 0])), None); // another pid
         assert_eq!(decode_a5_ultra(&short(&[0x01, 0x00, 0x62, 0x47, 0, 0, 0, 0, 0x09, 0, 0])), Some(Status::Asleep));
+        // The AX5 Pro Max: same frame, id fields not checked.
+        assert_eq!(decode_ax5(&short(&[0x01, 0x00, 0x00, 0x10, 0, 0, 0, 0, 0x09, 44, 1])), Some(Status::Reading(44, true, false)));
+        assert_eq!(decode_ax5(&short(&[0; 11])), Some(Status::Asleep));
+        assert_eq!(decode_ax5(&short(&[0, 0, 0, 0, 0, 0, 0, 0, 0x09, 101, 0])), None);
+        assert_eq!(decode_ax5(&reply(&good)), None);
+        assert!(known_on_shared_id("ax5 promax") && known_on_shared_id("a5 ultra") && !known_on_shared_id("other"));
     }
 }

@@ -16,10 +16,11 @@
 //!   reply        50 49 08 .. .. .. .. .. NL NH CC 01 VL VV ...    VV = value
 //!
 //! Only remote mode and these two reads are sent. No reply to remote mode means the headset is off,
-//! out of range or in Bluetooth mode.
+//! out of range or in Bluetooth mode. The dongle is asked rarely (gate.rs).
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::drivers::gate;
 use crate::hid::{HidColl, HidDev};
 use crate::util::{Deadline, hex4};
 
@@ -117,6 +118,8 @@ struct Dongle {
     d: HidDev,
     rid: u8,
     frames: Frames,
+    /// The last command reached the receiver.
+    sent: bool,
 }
 
 impl Dongle {
@@ -146,7 +149,8 @@ impl Dongle {
         let seq = next_seq();
         let mut cmd = vec![0x50, 0x41, group, seq];
         cmd.extend_from_slice(body);
-        if !self.send_command(&cmd) {
+        self.sent = self.send_command(&cmd);
+        if !self.sent {
             return None;
         }
         let end = Deadline::in_ms(ms);
@@ -174,7 +178,7 @@ fn read(c: &HidColl, pid: u16) -> Option<(i32, bool)> {
     let d = HidDev::open(c)?;
     d.flush();
     let rid = if pid == 0x0552 { MACRONIX } else { YS_TECH };
-    let mut g = Dongle { d, rid, frames: Frames::default() };
+    let mut g = Dongle { d, rid, frames: Frames::default(), sent: false };
     if rid == MACRONIX && g.d.write(&[MACRONIX, 0x40]) {
         let end = Deadline::in_ms(500);
         while !end.passed() {
@@ -183,12 +187,15 @@ fn read(c: &HidColl, pid: u16) -> Option<(i32, bool)> {
             }
         }
     }
-    if !g.remote(true) {
-        return None;
+    let on = g.remote(true);
+    // Off again even when "on" was not acknowledged: a receiver left forwarding is what the
+    // "mute until replugged" reports point at.
+    let reached = g.sent;
+    let level = if on { g.get(BATTERY).filter(|&l| l <= 100) } else { None };
+    let cable = level.is_some() && g.get(CABLE) == Some(1);
+    if reached {
+        g.remote(false);
     }
-    let level = g.get(BATTERY).filter(|&l| l <= 100);
-    let cable = g.get(CABLE) == Some(1);
-    g.remote(false);
     level.map(|l| (l as i32, cable))
 }
 
@@ -208,11 +215,12 @@ pub fn poll(ctx: &mut PollContext) {
             grace_sec: 600,
             ..Default::default()
         };
-        let s = match read(first, pid) {
-            Some((level, charging)) => DeviceStatus { percent: level, charging, ..base },
-            None => DeviceStatus { connected: false, ..base },
-        };
-        ctx.add(s, VID, pid);
+        ctx.claim(VID, pid); // nothing else asks it, also between our queries
+        let off = DeviceStatus { connected: false, ..base.clone() };
+        let answer = || read(first, pid).map(|(percent, charging)| DeviceStatus { percent, charging, ..base });
+        if let Some(s) = gate::gated(&first.path, off, answer) {
+            ctx.add(s, VID, pid);
+        }
     }
 }
 

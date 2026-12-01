@@ -1,6 +1,6 @@
 //! SetupAPI helpers for device-node properties (used by the Bluetooth fallback and AirPods).
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    DIGCF_ALLCLASSES, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA, SP_DEVINFO_DATA, SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList,
+    CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_DevNode_PropertyW, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS, DIGCF_ALLCLASSES, DIGCF_PRESENT, HDEVINFO,SP_DEVICE_INTERFACE_DATA, SP_DEVINFO_DATA, SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList,
     SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW,
     SetupDiOpenDeviceInterfaceW,
 };
@@ -22,6 +22,38 @@ pub const fn key(d1: u32, d2: u16, d3: u16, d4: [u8; 8], pid: u32) -> DEVPROPKEY
 pub const BT_BATTERY: DEVPROPKEY = key(0x104EA319, 0x6EE2, 0x4701, [0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5], 2);
 pub const IS_CONNECTED: DEVPROPKEY = key(0x83DA6326, 0x97A6, 0x4088, [0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29], 15);
 pub const CLASS_OF_DEVICE: DEVPROPKEY = key(0x2BD67D8B, 0x8BEB, 0x48D5, [0x87, 0xE0, 0x6C, 0xDA, 0x34, 0x28, 0x04, 0x0A], 10);
+
+/// Instance ids of the present device nodes of one enumerator ("USB"): the list alone, far cheaper
+/// than a device set when no property is needed.
+pub fn present_ids(enumerator: &str) -> Vec<String> {
+    let filter = HSTRING::from(enumerator);
+    let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    // The list can grow between the two calls: ask again then.
+    for _ in 0..3 {
+        let mut len = 0;
+        if unsafe { CM_Get_Device_ID_List_SizeW(&mut len, &filter, flags) } != CR_SUCCESS {
+            break;
+        }
+        let mut buf = vec![0u16; len as usize];
+        if unsafe { CM_Get_Device_ID_ListW(&filter, &mut buf, flags) } == CR_SUCCESS {
+            return buf.split(|&c| c == 0).filter(|id| !id.is_empty()).map(String::from_utf16_lossy).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The "is connected" property of one device node, read from that node alone: no device list is
+/// built. None when the node is gone or does not say.
+pub fn node_connected(instance_id: &str) -> Option<bool> {
+    let id = HSTRING::from(instance_id);
+    let mut node = 0;
+    if unsafe { CM_Locate_DevNodeW(&mut node, PCWSTR(id.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS {
+        return None;
+    }
+    let (mut kind, mut value, mut size) = (DEVPROPTYPE::default(), 0u8, 1u32);
+    let read = unsafe { CM_Get_DevNode_PropertyW(node, &IS_CONNECTED, &mut kind, Some(&mut value), &mut size, 0) };
+    (read == CR_SUCCESS && kind == DEVPROP_TYPE_BOOLEAN).then_some(value != 0)
+}
 
 pub fn guid_string(g: &GUID) -> String {
     let mut buf = [0u16; 64];

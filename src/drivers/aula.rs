@@ -30,7 +30,9 @@ use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, hex4};
 
-const RECEIVERS: [(u16, u16); 3] = [(0x3554, 0xFA09), (0x3554, 0xFB40), (0x41E4, 0x2001)];
+/// 41E4:2004 is the receiver of the MCHOSE G98 V2 / G98 Pro (#933): the same request, read on both
+/// in HaloBattery (#378 there) and FerrisPulse; not tried on hardware here.
+const RECEIVERS: [(u16, u16); 4] = [(0x3554, 0xFA09), (0x3554, 0xFB40), (0x41E4, 0x2001), (0x41E4, 0x2004)];
 const REPORT: u8 = 0x13;
 const CMD_IDENTITY: u8 = 0x05;
 const CMD_BATTERY: u8 = 0x4A;
@@ -127,6 +129,8 @@ fn query(d: &HidDev) -> Option<(i32, bool)> {
 
 #[derive(Default)]
 struct State {
+    /// The last level read off the cable (or at full), and when.
+    before: Option<(i32, u64)>,
     answered: bool,
     misses: u32,
     backoffs: u32,
@@ -192,6 +196,16 @@ fn name(product: &str, id: (u16, u16), model: Option<[u8; 6]>) -> String {
     }
 }
 
+/// With the cable in, the level stays where it was when charging began (an F84 read 17 % for as long
+/// as it was wired: the original C++ BatteryHub 1.1.3), so the one from before is shown next to the
+/// bolt, and the reading again once it says full. (level, when it was read; -1 when none is known).
+fn shown_level(level: i32, charging: bool, before: Option<(i32, u64)>) -> (i32, Option<u64>) {
+    if !charging || level == 100 {
+        return (level, None);
+    }
+    before.map_or((-1, None), |(level, at)| (level, Some(at)))
+}
+
 pub fn poll(ctx: &mut PollContext) {
     for (vid, pid) in RECEIVERS {
         let colls = ctx.find(vid, pid, is_by_collection);
@@ -229,16 +243,24 @@ pub fn poll(ctx: &mut PollContext) {
             continue;
         };
         with((vid, pid), |s| {
-            *s = State { answered: true, identity: s.identity.take(), ..Default::default() };
+            *s = State { answered: true, identity: s.identity.take(), before: s.before, ..Default::default() };
         });
         let product = hid::product_string(c);
         let model = receiver_model(c, &d, &product);
+        let (percent, measured_at) = with((vid, pid), |s| {
+            let shown = shown_level(level, charging, s.before);
+            if !charging || level == 100 {
+                s.before = Some((level, crate::history::now_secs()));
+            }
+            shown
+        });
         let s = DeviceStatus {
             key: format!("aula:{}:{}", hex4(vid), hex4(pid)),
             name: name(&product, (vid, pid), model),
             kind: DeviceKind::Keyboard,
             via: "2.4 GHz receiver".into(),
-            percent: level,
+            percent,
+            measured_at,
             charging,
             hw: Some((vid, pid)),
             grace_sec: 1800,
@@ -251,6 +273,14 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_while_charging() {
+        assert_eq!(shown_level(60, false, None), (60, None));
+        assert_eq!(shown_level(17, true, Some((55, 9))), (55, Some(9)));
+        assert_eq!(shown_level(17, true, None), (-1, None));
+        assert_eq!(shown_level(100, true, Some((55, 9))), (100, None));
+    }
 
     #[test]
     fn request_frame() {

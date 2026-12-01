@@ -22,7 +22,11 @@ use crate::util::{Deadline, hex4};
 /// (VID, cable PID, receiver PID, name, EM901X reply)
 /// A cable id of 0 = none. Sharkoon Skiller SGM50W: the same pair of collections and request, as
 /// the original C++ BatteryHub reads it.
-const MODELS: [(u16, u16, u16, &str, bool); 3] = [
+/// iRocks M31R: the same pair of collections, on interfaces its report does not give (the original
+/// C++ BatteryHub 1.1.3; not tried on hardware).
+const ANY_INTERFACE: u16 = 0x14A5;
+const MODELS: [(u16, u16, u16, &str, bool); 4] = [
+    (ANY_INTERFACE, 0x0000, 0xC009, "iRocks M31R", false),
     (0x260D, 0x1090, 0x1074, "DAREU EM901X", true),
     (0x25A7, 0xFA7B, 0xFA7C, "Fantech Helios Go XD5", false),
     (0x260D, 0x0000, 0x1125, "Sharkoon Skiller SGM50W", true),
@@ -59,8 +63,8 @@ fn poll_model(ctx: &mut PollContext, vid: u16, cable: u16, receiver: u16, name: 
         if ctx.is_claimed(vid, pid) || (cable_read && pid == receiver) {
             continue;
         }
-        let inputs = ctx.find(vid, pid, |c| c.iface == 1 && c.page() == 0xFF01 && c.usage() == 0x0000 && c.in_len() == LEN);
-        let features = ctx.find(vid, pid, |c| c.iface == 1 && c.page() == 0xFF02 && c.usage() == 0x0002 && c.feat_len() == LEN);
+        let inputs = ctx.find(vid, pid, |c| (vid == ANY_INTERFACE || c.iface == 1) && c.page() == 0xFF01 && c.usage() == 0x0000 && c.in_len() == LEN);
+        let features = ctx.find(vid, pid, |c| (vid == ANY_INTERFACE || c.iface == 1) && c.page() == 0xFF02 && c.usage() == 0x0002 && c.feat_len() == LEN);
         // Never pair collections of different devices that share the id.
         if inputs.len() != 1 || features.len() != 1 {
             continue;

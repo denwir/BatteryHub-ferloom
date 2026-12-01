@@ -57,6 +57,7 @@ Dec = дек
 Details = Подробности
 Device = Устройство
 Device information = Сведения об устройстве
+measured {age} = измерено {age}
 Device key = Ключ устройства
 Discharge history = История разрядок
 Discharge rate = Скорость разрядки

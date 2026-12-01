@@ -13,7 +13,7 @@ use crate::device::{Buds, DeviceKind};
 
 const SERVICE: u128 = 0xAEAC4A03_DFF5_498F_843A_34487CF133EB;
 
-pub(super) const MODEL: Model = Model { matches, read, kind: DeviceKind::Earbuds, every: 60, keep: 300 };
+pub(super) const MODEL: Model = Model { matches, read, kind: DeviceKind::Earbuds, every: super::bt_link::SESSION_EVERY, keep: 660 };
 
 fn matches(d: &Device) -> bool {
     let n = d.name.to_lowercase();

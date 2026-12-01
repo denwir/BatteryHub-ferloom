@@ -136,6 +136,7 @@ pub fn poll(ctx: &mut PollContext) {
                 if !e.connected && s.connected {
                     e.connected = true;
                     e.percent = s.percent;
+                    e.stamp_measurement();
                 }
                 e.charging |= s.charging;
                 ctx.claim(vid, pid);

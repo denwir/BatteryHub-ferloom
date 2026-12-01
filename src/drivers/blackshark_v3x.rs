@@ -79,6 +79,7 @@ pub fn poll(ctx: &mut PollContext) {
         }
         let Some(d) = HidDev::open_feature_only(c) else { continue };
         let Some(level) = get(&d, CMD_LEVEL).filter(|&l| l <= 100) else { continue };
+        let measured_at = Some(crate::history::now_secs());
         let charging = get(&d, CMD_CHARGING) == Some(1);
         let s = DeviceStatus {
             key: format!("blackshark:{}", hex4(pid)),
@@ -88,6 +89,7 @@ pub fn poll(ctx: &mut PollContext) {
             hw: Some((VID, pid)),
             grace_sec: 600,
             percent: level as i32,
+            measured_at,
             charging,
             ..Default::default()
         };

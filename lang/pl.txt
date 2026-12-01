@@ -57,6 +57,7 @@ Dec = gru
 Details = Szczegóły
 Device = Urządzenie
 Device information = Informacje o urządzeniu
+measured {age} = zmierzono {age}
 Device key = Klucz urządzenia
 Discharge history = Historia rozładowania
 Discharge rate = Tempo rozładowania

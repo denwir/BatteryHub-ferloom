@@ -353,6 +353,7 @@ fn read_one(c: &HidColl) -> Option<State> {
 #[derive(Clone, Copy)]
 struct Last {
     at: Instant,
+    measured_at: Option<u64>,
     state: State,
     /// How long `state` stands before the next read.
     wait: Duration,
@@ -390,8 +391,8 @@ fn poll_all(ctx: &mut PollContext) {
     let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let cached = *guard;
     let fresh = cached.filter(|l| l.at.elapsed() < l.wait);
-    let state = match fresh {
-        Some(l) => l.state,
+    let last = match fresh {
+        Some(l) => l,
         None => {
             // Switching mode interrupts the headset's audio; only do it at a silent mixer.
             let read = if crate::audio::silent("blackshark") {
@@ -400,8 +401,14 @@ fn poll_all(ctx: &mut PollContext) {
                 State::Unknown
             };
             let (state, wait) = after_read(cached.map(|l| l.state), read);
-            *guard = Some(Last { at: Instant::now(), state, wait });
-            state
+            let measured_at = match read {
+                State::Reading(_) => Some(crate::history::now_secs()),
+                State::Unknown => cached.and_then(|l| l.measured_at),
+                State::Offline => None,
+            };
+            let last = Last { at: Instant::now(), measured_at, state, wait };
+            *guard = Some(last);
+            last
         }
     };
     drop(guard);
@@ -414,8 +421,8 @@ fn poll_all(ctx: &mut PollContext) {
         grace_sec: 600,
         ..Default::default()
     };
-    let s = match state {
-        State::Reading(r) => DeviceStatus { percent: r.percent, charging: r.charging, full: r.full, millivolts: r.mv, ..base },
+    let s = match last.state {
+        State::Reading(r) => DeviceStatus { percent: r.percent, measured_at: last.measured_at, charging: r.charging, full: r.full, millivolts: r.mv, ..base },
         State::Offline => DeviceStatus { connected: false, ..base },
         State::Unknown => base,
     };

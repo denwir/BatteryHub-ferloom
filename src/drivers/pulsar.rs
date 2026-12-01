@@ -75,10 +75,10 @@ fn query(c: &HidColl) -> Option<Option<i32>> {
 /// src/drivers/pulsar.cpp, from USB captures in its issue #911). Not confirmed on hardware here.
 const B4: [(u16, &str, bool); 2] = [(0x7401, "Pulsar ZYWOO The Chosen X", true), (0x5405, "Pulsar wireless mouse", false)];
 
-/// `(level, charging)` from `B4 LL .. .. 84|85|(86 on the cable) 40 CC` (report id 0 stripped).
-pub fn b4_parse(r: &[u8], cable: bool) -> Option<(i32, bool)> {
-    let marker = r.len() >= 7 && (matches!(r[4], 0x84 | 0x85) || (cable && r[4] == 0x86));
-    (marker && r[0] == 0xB4 && r[1] <= 100 && r[5] == 0x40 && r[6] <= 1).then(|| (i32::from(r[1]), r[6] != 0))
+/// `(level, charging)` from `B4 LL .. .. ?? 40 CC` (report id 0 stripped). Byte 4 varies between
+/// captures (73, 81, 82, 84, 85, 86), so it is not checked (the original's 1.1.3).
+pub fn b4_parse(r: &[u8]) -> Option<(i32, bool)> {
+    (r.len() >= 7 && r[0] == 0xB4 && r[1] <= 100 && r[5] == 0x40 && r[6] <= 1).then(|| (i32::from(r[1]), r[6] != 0))
 }
 
 fn poll_b4(ctx: &mut PollContext) {
@@ -89,7 +89,7 @@ fn poll_b4(ctx: &mut PollContext) {
             continue;
         }
         let colls = ctx.find(VID, pid, |c| c.page() == 0x0001 && c.usage() == 0x0000 && c.in_len() as usize == LEN && c.out_len() as usize == LEN);
-        let Some((percent, charging)) = colls.iter().find_map(|c| HidDev::open(c)?.ask(&request, 1000, |r| b4_parse(r, cable))) else { continue };
+        let Some((percent, charging)) = colls.iter().find_map(|c| HidDev::open(c)?.ask(&request, 1000, b4_parse)) else { continue };
         let s = DeviceStatus {
             key: format!("pulsar:{}", hex4(pid)),
             name: name.into(),
@@ -150,10 +150,10 @@ mod tests {
 
     #[test]
     fn b4_replies() {
-        assert_eq!(b4_parse(&[0xB4, 100, 0, 0, 0x84, 0x40, 0], false), Some((100, false)));
-        assert_eq!(b4_parse(&[0xB4, 55, 0, 0, 0x86, 0x40, 1], true), Some((55, true)));
-        assert_eq!(b4_parse(&[0xB4, 55, 0, 0, 0x86, 0x40, 1], false), None);
-        assert_eq!(b4_parse(&[0xB4, 0, 0, 0, 0, 0, 0], false), None); // the request read back
+        assert_eq!(b4_parse(&[0xB4, 100, 0, 0, 0x84, 0x40, 0]), Some((100, false)));
+        assert_eq!(b4_parse(&[0xB4, 55, 0, 0, 0x73, 0x40, 1]), Some((55, true)));
+        assert_eq!(b4_parse(&[0xB4, 55, 0, 0, 0x86, 0x41, 1]), None);
+        assert_eq!(b4_parse(&[0xB4, 0, 0, 0, 0, 0, 0]), None); // the request read back
     }
 
     #[test]

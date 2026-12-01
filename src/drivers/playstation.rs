@@ -51,6 +51,11 @@ fn decode_report(pid: u16, bt: bool, r: &[u8]) -> Report {
             return Report::NoController;
         }
         let cable = b & 0x10 != 0;
+        // A real DS4 on USB is powered by that cable, so its cable bit is set. Pads that only act as a
+        // DS4 over their own dongle leave the byte at 0, which read as a constant 5 %: unknown.
+        if !bt && pid != 0x0BA0 && !cable {
+            return Report::Battery(-1, false);
+        }
         let pct = if cable { if level >= 11 { 100 } else { clamp100(level * 10) } } else { clamp100(level * 10 + 5) };
         Report::Battery(pct, cable && level < 11)
     } else {
@@ -118,7 +123,7 @@ pub fn poll(ctx: &mut PollContext) {
             hw: Some((c.vid, c.pid)),
             ..Default::default()
         };
-        ctx.out.push(s);
+        ctx.push(s);
         ctx.claim(c.vid, c.pid);
     }
 }

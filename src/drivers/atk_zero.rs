@@ -64,7 +64,7 @@ fn poll_zero(ctx: &mut PollContext) {
             Some((i32::from(level), charging))
         });
         let Some((percent, charging)) = found else { continue };
-        ctx.out.push(DeviceStatus {
+        ctx.push(DeviceStatus {
             key: key.into(),
             name: "ATK Zero".into(),
             kind: DeviceKind::Mouse,
@@ -103,7 +103,7 @@ fn poll_nano(ctx: &mut PollContext) {
     // The dongle speaks this protocol: nothing else asks it.
     ctx.claim(VID, NANO_8K);
     let Some((percent, charging)) = found else { return };
-    ctx.out.push(DeviceStatus {
+    ctx.push(DeviceStatus {
         key: "atknano8k:1178".into(),
         name: "ATK 8K Nano mouse".into(),
         kind: DeviceKind::Mouse,

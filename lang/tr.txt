@@ -57,6 +57,7 @@ Dec = Ara
 Details = Ayrıntılar
 Device = Cihaz
 Device information = Cihaz bilgileri
+measured {age} = {age} ölçüldü
 Device key = Cihaz anahtarı
 Discharge history = Boşalma geçmişi
 Discharge rate = Boşalma hızı

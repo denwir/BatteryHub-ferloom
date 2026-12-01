@@ -76,7 +76,7 @@ fn poll_with(ctx: &mut PollContext, mut read: impl FnMut(&HidColl) -> Option<(i3
     // No fresh result: the taskbar's missing-device logic retains the last measurement.
     // Returning an unknown/asleep entry here would overwrite it with -1 on every timeout.
     let Some((pid, (percent, millivolts, charging))) = found else { return };
-    ctx.out.push(DeviceStatus {
+    ctx.push(DeviceStatus {
         key: "nzxt:2101".into(),
         name: "NZXT Lift Elite".into(),
         kind: DeviceKind::Mouse,

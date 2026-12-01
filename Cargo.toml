@@ -15,6 +15,11 @@ path = "src/lib.rs"
 name = "batteryhub-taskbar"
 path = "src/bin/taskbar.rs"
 
+# One read of every device as JSON on stdout, no window (for scripts and other apps)
+[[bin]]
+name = "batteryhub-json"
+path = "src/bin/json.rs"
+
 [dependencies.windows-future]
 version = "0.3.2"
 
@@ -35,6 +40,7 @@ features = [
   "Win32_Networking_WinSock",
   "Win32_Storage_FileSystem",
   "Win32_System_IO",
+  "Win32_System_Pipes",
   "Win32_System_Threading",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_Time",
@@ -44,9 +50,10 @@ features = [
   "Win32_System_Console",
   "Win32_System_DataExchange",
   "Win32_System_Memory",
+  "Win32_System_ProcessStatus",
+  "Wdk_Graphics_Direct3D",
   "Win32_System_WinRT",
   "Win32_System_SystemInformation",
-  "Win32_System_Performance",
   "Win32_System_Power",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",

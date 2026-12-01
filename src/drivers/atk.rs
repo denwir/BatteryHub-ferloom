@@ -22,6 +22,8 @@ use crate::util::{Deadline, hex4};
 
 const VID: u16 = 0x373B;
 const NANO_DONGLE: u16 = 0x1216;
+/// The NANO dongle, and the "ATK A9 PLUS 2.0 NK" id with the same collections (not tried on hardware).
+const IDS: [u16; 2] = [NANO_DONGLE, 0x1263];
 pub const CMD_LEVEL: u8 = 0x07;
 pub const CMD_CHARGING: u8 = 0x0F;
 const REPLY_MS: u64 = 700;
@@ -70,15 +72,16 @@ fn read(c: &HidColl) -> Option<(i32, bool)> {
 static NEXT_TRY: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, NANO_DONGLE) {
-        return;
-    }
-    let colls = ctx.find(VID, NANO_DONGLE, |c| c.page() == 0xFF05 && c.usage() == 0x0001 && c.out_len() >= 64 && c.in_len() >= 8);
+    // shortcut: one of these ids is read at a time; two such mice at once would need a state per id.
+    let found = IDS.into_iter().filter(|&pid| !ctx.is_claimed(VID, pid)).find_map(|pid| {
+        let colls = ctx.find(VID, pid, |c| c.page() == 0xFF05 && c.usage() == 0x0001 && c.out_len() >= 64 && c.in_len() >= 8);
+        (!colls.is_empty()).then_some((pid, colls))
+    });
     let mut next = NEXT_TRY.lock().unwrap_or_else(|e| e.into_inner());
-    if colls.is_empty() {
+    let Some((pid, colls)) = found else {
         *next = None;
         return;
-    }
+    };
     if next.is_some_and(|t| Instant::now() < t) {
         return;
     }
@@ -89,17 +92,17 @@ pub fn poll(ctx: &mut PollContext) {
     *next = None;
     drop(next);
     let s = DeviceStatus {
-        key: format!("atknk:{}", hex4(NANO_DONGLE)),
+        key: format!("atknk:{}", hex4(pid)),
         name: "ATK / VXE mouse".into(), // the dongle is shared by several models
         kind: DeviceKind::Mouse,
         via: "2.4 GHz receiver".into(),
         percent: level,
         charging,
-        hw: Some((VID, NANO_DONGLE)),
+        hw: Some((VID, pid)),
         grace_sec: 1800,
         ..Default::default()
     };
-    ctx.add(s, VID, NANO_DONGLE);
+    ctx.add(s, VID, pid);
 }
 
 #[cfg(test)]

@@ -57,6 +57,7 @@ Dec = Dez
 Details = Details
 Device = Gerät
 Device information = Geräteinformationen
+measured {age} = {age} gemessen
 Device key = Geräteschlüssel
 Discharge history = Entladeverlauf
 Discharge rate = Entladerate

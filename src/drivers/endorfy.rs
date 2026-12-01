@@ -9,7 +9,9 @@
 //!
 //!   request  output report 06:  06 07 80 05 5A 03 00 D6 0C 00
 //!   reply    input report 07, read with GetInputReport: RACE frames `05 TT <len LE> D6 0C ..`; the
-//!            battery is the 5D frame with payload `00 <role> <percent>`
+//!            battery is the 5D frame with payload `00 <role> <percent>`. A frame can be split over
+//!            several reports, and queued ones are drained first (the original's 1.1.3, from a user
+//!            who debugged it on an AKG)
 //!
 //! There is no charging flag. Not confirmed on hardware here.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
@@ -25,49 +27,77 @@ const REQUEST: [u8; 10] = [0x06, 0x07, 0x80, 0x05, 0x5A, 0x03, 0x00, 0xD6, 0x0C,
 const READS: usize = 12;
 const READ_GAP_MS: u64 = 60;
 
-/// The percent in an input report 07, if it holds the battery indication.
-pub fn parse(r: &[u8]) -> Option<i32> {
-    if r.len() < 9 || r[0] != IN_REPORT {
-        return None;
-    }
-    // Byte 1 counts the valid bytes from byte 3 on; what follows is left over from earlier answers.
-    let r = &r[..r.len().min(3 + r[1] as usize)];
-    let mut i = 3;
-    while i + 6 <= r.len() {
-        if r[i] != 0x05 {
-            i += 1;
-            continue;
-        }
-        let len = u16::from_le_bytes([r[i + 2], r[i + 3]]) as usize;
-        if len < 2 || i + 4 + len > r.len() {
+/// RACE bytes put back together from the valid bytes of successive reports 07.
+#[derive(Default)]
+pub struct Stream(Vec<u8>);
+
+impl Stream {
+    /// Adds one report; the percent once a whole battery indication has arrived.
+    pub fn feed(&mut self, r: &[u8]) -> Option<i32> {
+        if r.len() < 4 || r[0] != IN_REPORT {
             return None;
         }
-        if r[i + 1] == 0x5D && r[i + 4..i + 6] == [0xD6, 0x0C] && len >= 5 && r[i + 6] == 0 && r[i + 8] <= 100 {
-            return Some(i32::from(r[i + 8]));
+        // Byte 1 counts the valid bytes from byte 3 on; what follows is left over from earlier answers.
+        self.0.extend_from_slice(&r[3..r.len().min(3 + r[1] as usize)]);
+        loop {
+            let start = self.0.iter().position(|&b| b == 0x05).unwrap_or(self.0.len());
+            self.0.drain(..start);
+            if self.0.len() < 4 {
+                return None;
+            }
+            let len = u16::from_le_bytes([self.0[2], self.0[3]]) as usize;
+            if len > 256 {
+                self.0.drain(..1); // not a frame header
+                continue;
+            }
+            if self.0.len() < 4 + len {
+                return None; // the rest is in the next report
+            }
+            let f: Vec<u8> = self.0.drain(..4 + len).collect();
+            if f[1] == 0x5D && len >= 5 && f[4..6] == [0xD6, 0x0C] && f[6] == 0 && f[8] <= 100 {
+                return Some(i32::from(f[8]));
+            }
         }
-        i += 4 + len;
+    }
+}
+
+/// One query: queued reports are drained first, so that none is taken for the answer.
+fn exchange(d: &HidDev) -> Option<i32> {
+    let mut last = None;
+    for _ in 0..32 {
+        let r = d.get_input_report(IN_REPORT);
+        let empty = r.as_ref().is_none_or(|r| r.get(1) == Some(&0));
+        let same = r == last;
+        last = r;
+        if empty || same {
+            break;
+        }
+    }
+    if !d.write(&REQUEST) {
+        return None;
+    }
+    let mut stream = Stream::default();
+    let mut fed = false;
+    for attempt in 0..READS {
+        sleep_ms(READ_GAP_MS);
+        let Some(r) = d.get_input_report(IN_REPORT) else { continue };
+        // An unchanged report holds nothing new; only the very last read may take it as the answer.
+        if last.as_ref() == Some(&r) && (fed || attempt + 1 < READS) {
+            continue;
+        }
+        fed = true;
+        let level = stream.feed(&r);
+        last = Some(r);
+        if level.is_some() {
+            return level;
+        }
     }
     None
 }
 
 fn read(c: &HidColl) -> Option<i32> {
     let d = HidDev::open(c)?;
-    // Report 07 still holds the previous answer, so an unchanged read only counts as the last one.
-    let before = d.get_input_report(IN_REPORT);
-    if !d.write(&REQUEST) {
-        return None;
-    }
-    for attempt in 0..READS {
-        sleep_ms(READ_GAP_MS);
-        let Some(r) = d.get_input_report(IN_REPORT) else { continue };
-        if before.as_ref() == Some(&r) && attempt + 1 < READS {
-            continue;
-        }
-        if let Some(level) = parse(&r) {
-            return Some(level);
-        }
-    }
-    None
+    exchange(&d).or_else(|| exchange(&d))
 }
 
 pub fn poll(ctx: &mut PollContext) {
@@ -94,7 +124,8 @@ fn poll_model(ctx: &mut PollContext, vid: u16, pid: u16, key: &str, name: &str) 
         kind: DeviceKind::Headset,
         via: "2.4 GHz dongle".into(),
         hw: Some((vid, pid)),
-        grace_sec: 180,
+        // Multipoint and Bluetooth source switches leave a dongle without answers for a while.
+        grace_sec: 600,
         percent,
         ..Default::default()
     };
@@ -111,10 +142,16 @@ mod tests {
         let r = [
             0x07, 0x14, 0x80, 0x05, 0x5B, 0x03, 0x00, 0xD6, 0x0C, 0x00, 0x05, 0x5D, 0x05, 0x00, 0xD6, 0x0C, 0x00, 0x00, 77,
         ];
-        assert_eq!(parse(&r), Some(77));
-        assert_eq!(parse(&r[..10]), None); // the acknowledgement alone
+        assert_eq!(Stream::default().feed(&r), Some(77));
+        assert_eq!(Stream::default().feed(&r[..10]), None); // the acknowledgement alone
         let mut bad = r;
         bad[18] = 101;
-        assert_eq!(parse(&bad), None);
+        assert_eq!(Stream::default().feed(&bad), None);
+        // The same bytes split over two reports.
+        let mut s = Stream::default();
+        let first = [&[0x07, 0x0B, 0x80][..], &r[3..14]].concat();
+        let second = [&[0x07, 0x09, 0x80][..], &r[14..]].concat();
+        assert_eq!(s.feed(&first), None);
+        assert_eq!(s.feed(&second), Some(77));
     }
 }

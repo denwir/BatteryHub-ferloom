@@ -62,6 +62,31 @@ const ID_DEVICE: u32 = 100;
 /// Device bar: this many characters of a name, then "...".
 const CHIP_CHARS: usize = 5;
 
+/// The Device information grid, sized to its translated labels and the available client width.
+struct InfoGrid {
+    columns: usize,
+    cell_width: i32,
+    label_width: i32,
+    gap: i32,
+}
+
+impl InfoGrid {
+    fn new(width: i32, label_width: i32, gap: i32, min_value_width: i32) -> Self {
+        let columns = (width / (label_width + 2 * gap + min_value_width)).clamp(1, 3);
+        let cell_width = width.max(0) / columns;
+        let gap = gap.min(cell_width / 4);
+        let value_room = min_value_width.min(cell_width / 2);
+        let label_width = label_width.min((cell_width - 2 * gap - value_room).max(0));
+        Self { columns: columns as usize, cell_width, label_width, gap }
+    }
+
+    fn text_rects(&self, x: i32, y: i32, height: i32) -> (RECT, RECT) {
+        let value_offset = self.label_width + self.gap;
+        let value_width = self.cell_width - value_offset - self.gap;
+        (rect(x, y, self.label_width, height), rect(x + value_offset, y, value_width, height))
+    }
+}
+
 // ---- status passed between the processes -------------------------------------------------------
 
 const SEP: char = '\u{1F}';
@@ -910,7 +935,12 @@ impl Dash {
         }
         let y = y + card_h + gap;
         // Info card at the bottom, the chart fills the rest.
-        let info_h = self.px(118.0);
+        let info = self.info_rows(now);
+        let lf = self.fonts.get(self.px(12.0), 400, Face::Text);
+        let label_width = info.iter().map(|(label, _)| b.measure(label, lf).cx).max().unwrap_or(0) + self.px(2.0);
+        let grid = InfoGrid::new(w - 2 * pad - 2 * self.px(16.0), label_width, self.px(8.0), self.px(84.0));
+        let extra_rows = info.len().div_ceil(grid.columns).saturating_sub(3) as i32;
+        let info_h = self.px(118.0) + extra_rows * self.px(26.0);
         let chart_h = (h - y - info_h - gap - pad).max(self.px(160.0));
         if self.two_charts() {
             // Earbuds: one chart per bud.
@@ -920,17 +950,11 @@ impl Dash {
         } else {
             self.chart_card(b, rect(pad, y, w - 2 * pad, chart_h), &tr("Last 24 hours"), 24 * 3600, false, 0);
         }
-        self.info_card(b, rect(pad, y + chart_h + gap, w - 2 * pad, info_h));
+        self.info_card(b, rect(pad, y + chart_h + gap, w - 2 * pad, info_h), &info, &grid);
     }
 
-    fn info_card(&mut self, b: &mut Buffer, r: RECT) {
-        let t = self.theme;
-        let d = self.status.clone();
-        b.card(r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, self.px(8.0) as f32, t.card, t.stroke);
-        let p = self.px(16.0);
-        let hf = self.fonts.get(self.px(14.0), 600, Face::Text);
-        b.text(&tr("Device information"), hf, t.text, rect(r.left + p, r.top + p - self.px(2.0), self.px(300.0), self.px(20.0)), DT_LEFT | DT_SINGLELINE);
-        let now = history::now_secs();
+    fn info_rows(&self, now: u64) -> Vec<(String, String)> {
+        let d = &self.status;
         let mut rows: Vec<(&str, String)> = vec![
             (n_("Type"), d.kind.label()),
             (n_("Connection"), if d.via.is_empty() { "-".into() } else { tr(&d.via) }),
@@ -948,15 +972,24 @@ impl Dash {
         if d.millivolts > 0 {
             rows.insert(2, (n_("Battery voltage"), format!("{} mV", d.millivolts)));
         }
+        rows.into_iter().map(|(label, value)| (tr(label), value)).collect()
+    }
+
+    fn info_card(&mut self, b: &mut Buffer, r: RECT, rows: &[(String, String)], grid: &InfoGrid) {
+        let t = self.theme;
+        b.card(r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, self.px(8.0) as f32, t.card, t.stroke);
+        let p = self.px(16.0);
+        let hf = self.fonts.get(self.px(14.0), 600, Face::Text);
+        b.text(&tr("Device information"), hf, t.text, rect(r.left + p, r.top + p - self.px(2.0), self.px(300.0), self.px(20.0)), DT_LEFT | DT_SINGLELINE);
         let lf = self.fonts.get(self.px(12.0), 400, Face::Text);
         let vf = self.fonts.get(self.px(13.0), 400, Face::Text);
-        let cols = 3;
-        let col_w = (r.right - r.left - 2 * p) / cols;
-        for (i, (label, value)) in rows.iter().take(9).enumerate() {
-            let (cx, cy) = (r.left + p + (i as i32 % cols) * col_w, r.top + p + self.px(26.0) + (i as i32 / cols) * self.px(26.0));
-            let lw = self.px(110.0);
-            b.text(&tr(label), lf, t.faint, rect(cx, cy, lw, self.px(20.0)), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            b.text(value, vf, t.text, rect(cx + lw, cy, col_w - lw - self.px(8.0), self.px(20.0)), DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let cx = r.left + p + (i % grid.columns) as i32 * grid.cell_width;
+            let cy = r.top + p + (1 + i / grid.columns) as i32 * self.px(26.0);
+            let (label_rect, value_rect) = grid.text_rects(cx, cy, self.px(20.0));
+            b.text(label, lf, t.faint, label_rect, flags);
+            b.text(value, vf, t.text, value_rect, flags);
         }
     }
 
@@ -1743,6 +1776,50 @@ fn shown_detail(detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_information_fits_builtin_translations_at_narrow_widths() {
+        let labels = ["Type", "Connection", "Battery voltage", "Dock battery", "Details", "Hardware ID", "Readings stored", "History since", "Device key"];
+        let mut b = Buffer::new(1, 1).unwrap();
+        let mut fonts = Fonts::default();
+        for (code, source) in crate::i18n::BUILT_IN {
+            let lang = crate::i18n::parse(source);
+            let readings = crate::i18n::fill(&lang.texts["{count} (7 days)"], &[("count", "19")]);
+            for scale in [1.0, 1.5, 2.0] {
+                let px = |v: f32| (v * scale).round() as i32;
+                let lf = fonts.get(px(12.0), 400, Face::Text);
+                let vf = fonts.get(px(13.0), 400, Face::Text);
+                let label_width = labels.iter().map(|label| b.measure(&lang.texts[*label], lf).cx).max().unwrap() + px(2.0);
+                let value_width = [readings.as_str(), "evision:5088"].into_iter().map(|text| b.measure(text, vf).cx).max().unwrap();
+                for client_width in [800.0, 640.0] {
+                    let width = px(client_width) - 2 * px(28.0) - 2 * px(16.0);
+                    let grid = InfoGrid::new(width, label_width, px(8.0), px(84.0));
+                    if *code == "en" && client_width == 800.0 {
+                        assert_eq!(grid.columns, 3);
+                    }
+                    for col in 0..grid.columns {
+                        let x = col as i32 * grid.cell_width;
+                        let (label, value) = grid.text_rects(x, 0, px(20.0));
+                        assert!(label.right - label.left >= label_width, "{code} at {client_width} × {scale}");
+                        assert!(value.left >= label.right + px(8.0));
+                        assert!(value.right - value.left >= value_width, "{code} at {client_width} × {scale}");
+                        assert!(value.right + px(8.0) <= x + grid.cell_width);
+                        assert!(value.right <= width);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn device_information_reserves_value_space_for_an_oversized_label() {
+        let grid = InfoGrid::new(200, 300, 8, 84);
+        assert_eq!(grid.columns, 1);
+        let (label, value) = grid.text_rects(0, 0, 20);
+        assert_eq!(label.right + 8, value.left);
+        assert_eq!(value.right - value.left, 84);
+        assert_eq!(value.right, 192);
+    }
 
     #[test]
     fn status_round_trip() {

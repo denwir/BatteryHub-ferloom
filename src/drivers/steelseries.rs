@@ -227,6 +227,10 @@ const AEROX: &[AeroxModel] = &[
     AeroxModel { pid: 0x185A, receiver_pid: 0x1858, name: "SteelSeries Aerox 9 Wireless", wired: true, percent: false },
     AeroxModel { pid: 0x1840, receiver_pid: 0x1840, name: "SteelSeries Prime Wireless", wired: false, percent: false },
     AeroxModel { pid: 0x1842, receiver_pid: 0x1840, name: "SteelSeries Prime Wireless", wired: true, percent: false },
+    // The Prime Mini is read like the Prime Wireless by battery-hub (table.js) and the original C++
+    // BatteryHub 1.1.3; not tried on hardware.
+    AeroxModel { pid: 0x1848, receiver_pid: 0x1848, name: "SteelSeries Prime Mini Wireless", wired: false, percent: false },
+    AeroxModel { pid: 0x184A, receiver_pid: 0x1848, name: "SteelSeries Prime Mini Wireless", wired: true, percent: false },
     AeroxModel { pid: 0x1860, receiver_pid: 0x1860, name: "SteelSeries Aerox 5 Wireless Diablo IV Edition", wired: false, percent: false },
 ];
 
@@ -335,7 +339,7 @@ fn models() -> Vec<(Vec<u16>, AcceptFn, PollFn)> {
         (
             vec![
                 0x220E, 0x2212, 0x2216, 0x2236, 0x2269, 0x226D, 0x2232, 0x2253, 0x230A, 0x2317, 0x2202, 0x22A1, 0x227E, 0x2206, 0x2258, 0x229E, 0x22AD, 0x223A, 0x22A9,
-                0x227A, 0x22A4, 0x22A5, 0x220A, 0x22A7,
+                0x227A, 0x22A4, 0x22A5, 0x220A, 0x22A7, 0x22AB,
             ],
             page_ffc0,
             nova_family,
@@ -358,6 +362,7 @@ pub fn poll(ctx: &mut PollContext) {
             if let Some(dup) = ctx.out.iter_mut().find(|o| o.key == s.key) {
                 if s.via == "USB cable" {
                     *dup = s;
+                    dup.stamp_measurement();
                     dup.vid = vid;
                     dup.hw = Some((vid, pid));
                 }

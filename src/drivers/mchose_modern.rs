@@ -124,15 +124,16 @@ fn poll_k87(ctx: &mut PollContext) {
     colls.retain(|c| hid::product_string(c).trim() != crate::drivers::mchose_qhw::PRODUCT);
     let Some(first) = colls.first() else { return };
     let mut last = K87_LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let info = match &*last {
-        Some((at, info)) if at.elapsed() < KEYBOARD_EVERY => info.clone(),
+    let (at, info) = match &*last {
+        Some((at, info)) if at.elapsed() < KEYBOARD_EVERY => (*at, info.clone()),
         _ => {
             let info = colls.iter().find_map(|c| {
                 let d = HidDev::open(c)?;
                 d.ask(&request(), 1000, decode_keyboard)
             });
-            *last = Some((Instant::now(), info.clone()));
-            info
+            let at = Instant::now();
+            *last = Some((at, info.clone()));
+            (at, info)
         }
     };
     let name = hid::product_string(first);
@@ -147,7 +148,7 @@ fn poll_k87(ctx: &mut PollContext) {
         ..Default::default()
     };
     let s = match info {
-        Some(Info::Battery(percent, charging)) => DeviceStatus { percent, charging, ..base },
+        Some(Info::Battery(percent, charging)) => DeviceStatus { percent, charging, measured_at: crate::device::measurement_time(at), ..base },
         _ => DeviceStatus { asleep: true, ..base },
     };
     ctx.add(s, VID, K87);

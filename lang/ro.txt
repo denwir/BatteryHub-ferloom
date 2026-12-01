@@ -88,6 +88,7 @@ Delete {name}?\n\nIts battery history, statistics and settings are deleted and B
 Details = Detalii
 Device = Dispozitiv
 Device information = Informații despre dispozitiv
+measured {age} = măsurat {age}
 Device key = Cheia dispozitivului
 Discharge history = Istoricul descărcărilor
 Discharge rate = Rată de descărcare

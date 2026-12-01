@@ -47,7 +47,7 @@ const fn p(vid: u16, pid: u16, name: &'static str, group: &'static str, cable: b
     Product { vid, pid, name, group, cable }
 }
 
-const PRODUCTS: [Product; 81] = [
+const PRODUCTS: [Product; 86] = [
     p(0x3554, 0xF5BC, "Dark Project ME5 Pro", "darkproject-me5", false),
     // Redragon M916 family (K1NG), also Machenike's L7 Air 4K: receiver and cable, the same 08 04
     // read tested on an M916-ULT by MouseBatteryIndicator
@@ -78,6 +78,9 @@ const PRODUCTS: [Product; 81] = [
     p(0x373B, 0x10C9, "ATK mouse", "atk10c9", false),
     // ATK Dragonfly A9 Mini+ on the "Wireless mouse 8k dongle-L": checked on hardware.
     p(0x373B, 0x1278, "ATK mouse", "atk8k", false),
+    // ATK A9 Air+ on the "Wireless mouse 8k NANO dongle-L" (#940): its owner reads it with these
+    // frames in battery-hub (src/main/hid/drivers/kysona.js). Not tried on hardware here.
+    p(0x373B, 0x1279, "ATK A9 Air+", "atk1279", false),
     // Pulsar XS-1 8K Gen.2 receiver and its wired TenZ identity; both use report 8.
     p(0x3710, 0x5406, "Pulsar TenZ", "pulsar-xs1", false),
     // 3710:3415 / interface 1 / FF02:0002 (17-byte reports), verified with the original BatteryHub.
@@ -137,6 +140,13 @@ const PRODUCTS: [Product; 81] = [
     p(0x3554, 0xFB23, "DELUX mouse", "fb23", false),
     // Not confirmed on this id: reported with the same collections as the other HATOR receivers.
     p(0x379A, 0x3901, "HATOR Pulsar 3 Ultra", "pulsar3ultra", false),
+    // HATOR Pulsar 3 PRO Wireless receiver: the same FF02:0002 17/17 collection on interface 1 with
+    // FF03..FF05 beside it, from the device request of its owner.
+    p(0x379A, 0x3904, "HATOR Pulsar 3 PRO", "pulsar3pro", false),
+    // Not confirmed on these ids either: reported with the CompX receivers' collections.
+    p(0x379A, 0x0CF0, "HATOR Quasar 3WL", "quasar3wl", false),
+    p(0x260D, 0x1156, "DAREU CM610 MAX", "cm610max", false), // #926
+    p(0x260D, 0x1261, "DAREU AE6 V2", "ae6v2", false), // #927
     // MpandaMouse 4K (#856): read by the original C++ BatteryHub, as its reporter confirms there.
     p(0x3554, 0xF5AC, "MpandaMouse 4K", "f5ac", false),
     // Read by the original C++ BatteryHub 1.1.1 on these same frames: Lunacy One and the AJ179 V2
@@ -254,6 +264,8 @@ fn add_or_merge(ctx: &mut PollContext, mut s: DeviceStatus, prod: &Product, vid:
     if let Some(existing) = ctx.out.iter_mut().find(|o| o.key == s.key) {
         if prod.cable && vid == 0x3710 {
             existing.percent = s.percent;
+            s.stamp_measurement();
+            existing.measured_at = s.measured_at;
             existing.millivolts = s.millivolts;
             existing.charging = s.charging;
             existing.via = std::mem::take(&mut s.via);

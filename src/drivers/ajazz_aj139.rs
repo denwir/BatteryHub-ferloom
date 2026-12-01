@@ -17,6 +17,11 @@
 //! Only this read is sent; the configuration-write command and the Bluetooth OTA service are never
 //! touched. A level of 0 from the receiver means the mouse is off or out of range.
 //!
+//! The AJ139P V3 MAX (A8A5:2266) on the same collection: a listen recording made while its AJAZZ app
+//! ran shows the replies `AA 30 A5 0B 0A 01 01 01 LL PP` (91 %, then charging). A reply repeats the
+//! request's bytes 1..7, so the request sent is `55 30 A5 0B 0A 01 01 01`; not confirmed on hardware
+//! with this app.
+//!
 //! The Smailwolf RS6 (firmware FYA6-3311 V4.0.3) answers 100 % and no charging whatever its charge
 //! is, also while off; its own app hides the battery for that reason. So the AJ139 receiver is first
 //! asked whether the mouse is online (cmd ED, from PR #816), and a sleeping one is not read.
@@ -30,11 +35,13 @@ use crate::util::{Deadline, hex4};
 const PID: u16 = 0x2255;
 const RECEIVER_VID: u16 = 0xA8A5;
 const CABLE_VID: u16 = 0xA8A4;
+const PID_V3_MAX: u16 = 0x2266;
 /// (VID, PID, cable, name)
-const DEVICES: [(u16, u16, bool, &str); 3] = [
+const DEVICES: [(u16, u16, bool, &str); 4] = [
     (RECEIVER_VID, PID, false, "AJAZZ wireless mouse"),
     (CABLE_VID, PID, true, "AJAZZ wireless mouse"),
     (0x391D, 0x1A03, false, "VGN Dragonfly 3 Pro"),
+    (RECEIVER_VID, PID_V3_MAX, false, "AJAZZ AJ139P V3 MAX"),
 ];
 const CMD_BATTERY: u8 = 0x30;
 const CMD_ONLINE: u8 = 0xED;
@@ -61,6 +68,13 @@ pub fn request() -> [u8; 65] {
     let p = &mut r[1..];
     p[..5].copy_from_slice(&[0x55, CMD_BATTERY, 0xA5, 0x00, 0x2E]);
     p[3] = p[4..].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+    r
+}
+
+/// The AJ139P V3 MAX's battery request, report ID 0 first.
+fn v3_request() -> [u8; 65] {
+    let mut r = [0u8; 65];
+    r[1..9].copy_from_slice(&[0x55, CMD_BATTERY, 0xA5, 0x0B, 0x0A, 0x01, 0x01, 0x01]);
     r
 }
 
@@ -145,7 +159,7 @@ fn read(c: &HidColl, receiver: bool) -> Option<(i32, bool)> {
     if f0_eligible && online(&d) == Some(ONLINE_ASLEEP) {
         return None;
     }
-    let legacy_request_sent = d.write(&request());
+    let legacy_request_sent = d.write(&if c.pid == PID_V3_MAX { v3_request() } else { request() });
     let mut request_sent = legacy_request_sent;
     let mut freq_attempted = false;
     if should_try_freq_query(f0_eligible, legacy_request_sent, false) {
@@ -297,7 +311,8 @@ pub fn poll(ctx: &mut PollContext) {
             cable_present = true;
             cable = found;
         } else {
-            let s = match found {
+            // A level of 0 means the mouse is off or out of range.
+            let s = match found.filter(|&(level, _)| level > 0) {
                 Some((level, power)) => DeviceStatus {
                     key: format!("ajazz139:{}:{}", hex4(vid), hex4(pid)),
                     name: name.into(),
@@ -340,6 +355,7 @@ pub fn poll(ctx: &mut PollContext) {
             grace_sec: 1800,
             connected: picked.is_some(),
             percent: picked.as_ref().map(|s| s.level).unwrap_or(-1),
+            measured_at: picked.as_ref().filter(|s| s.level >= 0).and_then(|s| crate::device::measurement_time(s.at)),
             charging: picked.as_ref().is_some_and(|s| s.charging),
             ..Default::default()
         };
@@ -365,6 +381,15 @@ mod tests {
         assert_eq!(decode(&r), Some((76, false)));
         r[9] = 1;
         assert_eq!(decode(&r), Some((76, true)));
+    }
+
+    #[test]
+    fn v3_max() {
+        assert_eq!(v3_request()[..10], [0x00, 0x55, 0x30, 0xA5, 0x0B, 0x0A, 0x01, 0x01, 0x01, 0x00]);
+        // A reply from the recording of an AJ139P V3 MAX.
+        let mut r = vec![0u8; 64];
+        r[..10].copy_from_slice(&[0xAA, 0x30, 0xA5, 0x0B, 0x0A, 0x01, 0x01, 0x01, 0x5B, 0x01]);
+        assert_eq!(decode(&r), Some((91, true)));
     }
 
     #[test]

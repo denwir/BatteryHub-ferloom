@@ -16,6 +16,7 @@
 //!   level is valid (the reporter also saw 2 while charging, which Rapoo A HUB confirmed). The
 //!   layout is from pedro3z0/rapoo-software-linux (docs/PROTOCOL.md, "Live status report"); the
 //!   reply and the charging meaning were confirmed by the owner on Windows and in a local build.
+//!   A second owner's VT3 Max on this receiver sends 1 on battery and 2 on the dock (#424).
 //! * VT3SE on its 2.4 GHz dongle (PID 189F, "Rapoo Gaming Device"), which is asked instead of
 //!   pushing:
 //!
@@ -89,7 +90,7 @@ pub fn decode(r: &[u8]) -> Option<(i32, bool)> {
 
 /// `(percent, charging)` from a VT3 Max Gen2 status report.
 pub fn decode_status(r: &[u8]) -> Option<(i32, bool)> {
-    if r.len() != STATUS_LEN || r[0] != STATUS_ID || !matches!(r[7], 0 | 2) || r[8] > 100 {
+    if r.len() != STATUS_LEN || r[0] != STATUS_ID || r[7] > 2 || r[8] > 100 {
         return None;
     }
     // The receiver id alone is shared by other Rapoo firmware; the pid in the frame identifies
@@ -101,7 +102,7 @@ pub fn decode_status(r: &[u8]) -> Option<(i32, bool)> {
 /// Hub's VT_nrf54L decoder reads it, documented by the original C++ BatteryHub (GPL-3.0,
 /// src/drivers/rapoo_protocol.h; #668, #851): low nibble of byte 1 = link (0..2), byte 7 = 1 on
 /// battery or 2 charging, byte 8 = level. Only listened to.
-const NORDIC: [(u16, u16, &str); 14] = [
+const NORDIC: [(u16, u16, &str); 15] = [
     (0x1412, 0x4612, "Rapoo VT3"),
     (0x1416, 0x4616, "Rapoo VT7 Max"),
     (0x1410, 0x4610, "Rapoo VT0"),
@@ -116,6 +117,9 @@ const NORDIC: [(u16, u16, &str); 14] = [
     (0x1418, 0x4618, "Rapoo VT9 Max"),
     (0x1B06, 0x4B06, "Rapoo VT3 Max V2"),
     (0x1462, 0x4662, "Rapoo VT3 V2"), // #890, the reporter's frames
+    // A 13-byte FF00:0002 with the same report; no cable id known (the original C++ BatteryHub 1.1.3,
+    // from a report; not tried on hardware).
+    (0x1214, 0x0000, "Rapoo mouse"),
 ];
 
 /// `(percent, charging)` from a VT_nrf54L status report.
@@ -357,6 +361,9 @@ mod tests {
         let captured = [0x07u8, 0x20, 0x00, 0x20, 0x03, 0x20, 0x03, 0x00, 0x4C, 0x00, 0x03, 0x01, 0x01, 0x17, 0x46, 0x00, 0x00, 0x01, 0xB8];
         assert_eq!(decode_status(&captured), Some((76, false)));
         assert_eq!(decode_status(&status(100, 2)), Some((100, true)));
+        // A later comment on #424: a VT3 Max at 16 % on battery.
+        let on_battery = [0x07u8, 0x20, 0x03, 0x40, 0x06, 0x40, 0x06, 0x01, 0x10, 0x00, 0x03, 0x81, 0x00, 0x17, 0x46, 0x00, 0x00, 0x03, 0xB0];
+        assert_eq!(decode_status(&on_battery), Some((16, false)));
     }
 
     #[test]
@@ -366,7 +373,7 @@ mod tests {
         r[0] = 0x06; // command report, not the status push
         assert_eq!(decode_status(&r), None);
         r = status(50, 0);
-        r[7] = 0x01; // level not marked valid
+        r[7] = 0x03; // an unknown state
         assert_eq!(decode_status(&r), None);
         r = status(50, 0);
         r[8] = 101;

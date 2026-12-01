@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use windows::Win32::Foundation::GetLastError;
-use windows::Win32::UI::WindowsAndMessaging::{IDOK, MB_ICONINFORMATION, MB_OK, MB_OKCANCEL, MessageBoxW};
+use windows::Win32::UI::WindowsAndMessaging::{IDOK, MB_ICONINFORMATION, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
 use windows::core::HSTRING;
 
 use crate::hid::{self, HidColl, HidDev};
@@ -28,6 +28,8 @@ fn label(c: &HidColl) -> String {
 }
 
 fn message(text: &str, flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE) -> bool {
+    // On top: started from a terminal, the box can open behind its window and nothing seems to happen (#146).
+    let flags = flags | MB_SETFOREGROUND | MB_TOPMOST;
     unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from("BatteryHub - listen"), flags) == IDOK }
 }
 
