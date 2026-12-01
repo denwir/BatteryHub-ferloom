@@ -38,6 +38,8 @@ pub const COPY_HELLO: usize = 3;
 /// To the taskbar program: forget the (disconnected) device whose key is the data: its
 /// measurements, settings and entry.
 pub const COPY_DELETE: usize = 4;
+/// Explicit acknowledgement of deletion. Older taskbar builds returned 1 even when refusing it.
+pub const COPY_DELETED: usize = 2;
 /// To the taskbar program: remove the device's custom icon and use the built-in one again.
 pub const COPY_RESET_ICON: usize = 5;
 /// The taskbar program's hidden main window.
@@ -179,18 +181,23 @@ pub fn delete_question(name: &str) -> String {
 
 /// Forgets a device: through the taskbar program (it owns the history and the device list), or in
 /// the history file and the settings when it does not run.
-fn delete_device(from: HWND, key: &str) {
-    if send_to_taskbar(from, COPY_DELETE, key.as_bytes()) || taskbar_window().is_some() {
-        return;
+fn delete_device(from: HWND, key: &str) -> bool {
+    if let Some(main) = taskbar_window() {
+        return request_taskbar(main, from, COPY_DELETE, key.as_bytes()) == Some(COPY_DELETED);
     }
     let path = history::History::path(EDITION);
-    if let Ok(b) = std::fs::read(&path) {
-        let mut h = history::History::decode(&b);
-        if h.remove(key) {
-            let _ = h.save_to(&path);
+    match std::fs::read(&path) {
+        Ok(b) => {
+            let mut h = history::History::decode(&b);
+            if h.remove(key) && h.save_to(&path).is_err() {
+                return false;
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
     }
     crate::settings::forget_device(SETTINGS_KEY, key);
+    true
 }
 
 /// Removes a device's custom icon. The taskbar program owns the setting and its image cache, so
@@ -217,8 +224,14 @@ fn taskbar_window() -> Option<HWND> {
 
 fn send_to_taskbar(from: HWND, kind: usize, data: &[u8]) -> bool {
     let Some(main) = taskbar_window() else { return false };
+    request_taskbar(main, from, kind, data).is_some()
+}
+
+fn request_taskbar(main: HWND, from: HWND, kind: usize, data: &[u8]) -> Option<usize> {
     let cds = COPYDATASTRUCT { dwData: kind, cbData: data.len() as u32, lpData: data.as_ptr() as *mut c_void };
-    unsafe { SendMessageTimeoutW(main, WM_COPYDATA, WPARAM(from.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 2000, None).0 != 0 }
+    let mut result = 0;
+    let sent = unsafe { SendMessageTimeoutW(main, WM_COPYDATA, WPARAM(from.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut result)).0 };
+    (sent != 0).then_some(result)
 }
 
 /// Deletes a device's measurements: through the taskbar program (it owns the history), or in the
@@ -1543,8 +1556,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 &HSTRING::from(tr("Delete device")),
                                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                             );
-                            if answer == IDYES {
-                                delete_device(hwnd, &s.key);
+                            if answer == IDYES && delete_device(hwnd, &s.key) {
                                 // Another device, or close when it was the only one.
                                 let next = with(|d| {
                                     d.devices.retain(|(o, _)| o.key != s.key);

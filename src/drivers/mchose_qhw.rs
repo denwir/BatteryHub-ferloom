@@ -4,6 +4,7 @@
 //! name to QHW on FF80:0001. Its getBattery uses command 0x0904 with no payload.
 //! The response has two data bytes: charge state (0 on battery, 1 charging, 2 full)
 //! and percentage. The SDK matches the response header and sequence.
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -20,13 +21,12 @@ const ASK_EVERY: Duration = Duration::from_secs(3 * 60);
 
 #[derive(Default)]
 struct State {
-    path: String,
     asked: Option<Instant>,
     sequence: u8,
     last: Option<((i32, bool), u64)>,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+static STATE: Mutex<Option<HashMap<String, State>>> = Mutex::new(None);
 
 fn battery_header(len: u8, sequence: u8) -> [u8; 8] {
     [REPORT_ID, 1, 3, len, BATTERY_COMMAND[0], BATTERY_COMMAND[1], 0, sequence]
@@ -74,44 +74,61 @@ pub fn poll(ctx: &mut PollContext) {
     if ctx.is_claimed(VID, PID) {
         return;
     }
-    let colls = ctx.find(VID, PID, is_battery_collection);
-    let mut matching = colls.iter().filter(|c| hid::product_string(c).trim() == PRODUCT);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let (Some(c), None) = (matching.next(), matching.next()) else {
-        *state = None;
-        return;
-    };
-    let st = state.get_or_insert_with(State::default);
-    if st.path != c.path {
-        *st = State { path: c.path.clone(), ..Default::default() };
-    }
-    if st.asked.is_none_or(|asked| asked.elapsed() >= ASK_EVERY) {
-        st.asked = Some(Instant::now());
-        st.last = query(c, st.sequence).map(|reading| (reading, crate::history::now_secs()));
-        st.sequence = st.sequence.wrapping_add(1);
-    }
-    let Some(((percent, charging), measured_at)) = st.last else { return };
-    ctx.add(
-        DeviceStatus {
-            key: "mchose:3837:1015:g87v3".into(),
-            name: "MCHOSE G87 V3".into(),
-            kind: DeviceKind::Keyboard,
-            via: "2.4 GHz receiver".into(),
-            percent,
-            measured_at: Some(measured_at),
-            charging,
-            hw: Some((VID, PID)),
-            grace_sec: 1800,
-            ..Default::default()
+    let state = state.get_or_insert_with(HashMap::new);
+    poll_matching(ctx, state, |c| hid::product_string(c).trim() == PRODUCT, query);
+}
+
+fn poll_matching(
+    ctx: &mut PollContext,
+    state: &mut HashMap<String, State>,
+    product_matches: impl Fn(&HidColl) -> bool,
+    mut query: impl FnMut(&HidColl, u8) -> Option<(i32, bool)>,
+) {
+    state.retain(|path, _| ctx.colls.iter().any(|c| c.path == *path && (c.vid, c.pid) == (VID, PID) && is_battery_collection(c)));
+    ctx.poll_receivers(VID, PID, "mchose:3837:1015:g87v3",
+        |c| is_battery_collection(c) && product_matches(c),
+        |c| {
+            let reading = state.entry(c.path.clone()).or_default();
+            if reading.asked.is_none_or(|asked| asked.elapsed() >= ASK_EVERY) {
+                reading.asked = Some(Instant::now());
+                reading.last = query(c, reading.sequence).map(|reading| (reading, crate::history::now_secs()));
+                reading.sequence = reading.sequence.wrapping_add(1);
+            }
+            let ((percent, charging), measured_at) = reading.last?;
+            Some(DeviceStatus {
+                name: "MCHOSE G87 V3".into(),
+                kind: DeviceKind::Keyboard,
+                via: "2.4 GHz receiver".into(),
+                percent,
+                measured_at: Some(measured_at),
+                charging,
+                hw: Some((VID, PID)),
+                grace_sec: 1800,
+                ..Default::default()
+            })
         },
-        VID,
-        PID,
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_receivers_keep_separate_readings_and_disconnect_independently() {
+        let receiver = |path: &str| HidColl { path: path.into(), vid: VID, pid: PID, iface: 2, usage_page: 0xFF80,
+            usage_id: 1, input_len: 64, output_len: 64, ..Default::default() };
+        let mut ctx = PollContext { colls: vec![receiver("a"), receiver("b")], ..Default::default() };
+        let mut state = HashMap::new();
+        poll_matching(&mut ctx, &mut state, |_| true, |c, _| Some((if c.path == "a" { 30 } else { 70 }, false)));
+        assert_eq!(ctx.out.iter().map(|s| s.percent).collect::<Vec<_>>(), [30, 70]);
+        assert_ne!(ctx.out[0].key, ctx.out[1].key);
+        let key = ctx.out[1].key.clone();
+        let mut ctx = PollContext { colls: vec![receiver("b")], ..Default::default() };
+        poll_matching(&mut ctx, &mut state, |_| true, |_, _| panic!("remaining receiver should still be cached"));
+        assert_eq!((state.len(), ctx.out[0].key.as_str(), ctx.out[0].percent), (1, key.as_str(), 70));
+    }
 
     #[test]
     fn qhw_battery_request() {
