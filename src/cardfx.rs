@@ -7,6 +7,16 @@ use windows::Win32::Foundation::COLORREF;
 
 use crate::ui::split;
 
+/// A DPI chip drawn on the card: its area in card pixels and the stage it switches to.
+#[derive(Clone, Copy, Debug)]
+pub struct DpiHit {
+    pub x0: i32,
+    pub x1: i32,
+    pub y0: i32,
+    pub y1: i32,
+    pub stage: usize,
+}
+
 /// A card's rendered content (premultiplied BGRA, transparent around the text and chart).
 pub struct CardContent {
     pub sig: u64,
@@ -16,6 +26,8 @@ pub struct CardContent {
     pub px: Vec<u32>,
     /// Half-resolution copy for the blur, made the first time the content is blurred.
     pub half: std::cell::OnceCell<Half>,
+    /// DPI chips on the card (empty for devices without DPI).
+    pub dpi_hits: Vec<DpiHit>,
 }
 
 /// Pixels at half the width and height, 16 bits per channel (b, g, r, a) in one u64, so the blur
@@ -334,7 +346,7 @@ mod tests {
 
     #[test]
     fn card_frame_composes_background_and_content() {
-        let content = Rc::new(CardContent { sig: 0, key: "k".into(), w: 20, h: 10, px: vec![0xFFFF_FFFF; 200], half: std::cell::OnceCell::new() });
+        let content = Rc::new(CardContent { sig: 0, key: "k".into(), w: 20, h: 10, px: vec![0xFFFF_FFFF; 200], half: std::cell::OnceCell::new(), dpi_hits: Vec::new() });
         let bg = CardBg { bx: 0, bw: 20, h: 10, radius: 3, bg: rgb(10, 10, 10), border: rgb(50, 50, 50) };
         let mut dst = vec![0u32; 30 * 10];
         let mut sc = BlurScratch::default();
@@ -359,7 +371,7 @@ mod tests {
                 px[y * 20 + x] = 0xFFFF_FFFF;
             }
         }
-        let c = Rc::new(CardContent { sig: 0, key: "k".into(), w: 20, h: 20, px, half: std::cell::OnceCell::new() });
+        let c = Rc::new(CardContent { sig: 0, key: "k".into(), w: 20, h: 20, px, half: std::cell::OnceCell::new(), dpi_hits: Vec::new() });
         let bg = CardBg { bx: 0, bw: 20, h: 20, radius: 2, bg: rgb(0, 0, 0), border: rgb(0, 0, 0) };
         let mut dst = vec![0u32; 400];
         compose_card(&mut dst, 20, 20, 20, &bg, &[(c, 1.0, 4)], &mut BlurScratch::default());

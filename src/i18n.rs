@@ -34,6 +34,7 @@ pub const fn n_(english: &'static str) -> &'static str {
 /// The built-in languages (code, file).
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("en", include_str!("../lang/en.txt")),
+    ("bn", include_str!("../lang/bn.txt")),
     ("cs", include_str!("../lang/cs.txt")),
     ("de", include_str!("../lang/de.txt")),
     ("es", include_str!("../lang/es.txt")),
@@ -463,6 +464,7 @@ mod tests {
         assert_eq!(pick("zh-Hant-HK", &codes), "zh-TW");
         assert_eq!(pick("zh-SG", &codes), "zh-CN");
         assert_eq!(pick("de-AT", &codes), "de");
+        assert_eq!(pick("bn-BD", &codes), "bn");
         assert_eq!(pick("ro-RO", &codes), "ro");
         assert_eq!(pick("fi-FI", &codes), "en");
     }

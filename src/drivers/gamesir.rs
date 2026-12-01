@@ -8,6 +8,13 @@
 //! From issue #826 (captured and compared with GameSir's app) and BrimDeck
 //! (src/BrimDeck.Core/Brands/GameSir.cs, from GamesirBatteryTray, MIT). The status frames streamed
 //! on the same collection (F4 ..) are skipped.
+//!
+//! The same 12 report on FFF0:0040 (byte 35 charging, byte 36 level) is also read, not tried on
+//! hardware here, from:
+//!  * the Cyclone 2 on 3537:100B, asked with 0F 03 (github.com/vdemonchy/cyclone2-linux, as the
+//!    original C++ BatteryHub reads it, confirmed on one there);
+//!  * the other editions of the G7 Pro in GameSir Connect's table, asked with 0F 0B, "read current
+//!    profile" (HaloBattery, MIT, providers/gamesir.py).
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::Deadline;
@@ -17,8 +24,27 @@ const CABLE: u16 = 0x10C5;
 const RECEIVER: u16 = 0x10C6;
 const STATUS_PAD: u16 = 0x1098;
 
+/// (product, on its cable, name, command byte after 0F) of the pads that send report 12.
+const PADS: [(u16, bool, &str, u8); 15] = [
+    (CABLE, true, "GameSir G7 Pro 8K", 0xF2),
+    (RECEIVER, false, "GameSir G7 Pro 8K", 0xF2),
+    (0x100B, false, "GameSir Cyclone 2", 0x03),
+    (0x10B7, true, "GameSir G7 Pro", 0x0B),
+    (0x10B9, false, "GameSir G7 Pro", 0x0B),
+    (0x10C7, true, "GameSir G7 Pro", 0x0B),
+    (0x10C8, false, "GameSir G7 Pro", 0x0B),
+    (0x10C9, true, "GameSir G7 Pro", 0x0B),
+    (0x10CA, false, "GameSir G7 Pro", 0x0B),
+    (0x10CB, true, "GameSir G7 Pro", 0x0B),
+    (0x10CC, false, "GameSir G7 Pro", 0x0B),
+    (0x10CD, true, "GameSir G7 Pro", 0x0B),
+    (0x10CE, false, "GameSir G7 Pro", 0x0B),
+    (0x10FD, true, "GameSir G7 Pro", 0x0B),
+    (0x10FE, false, "GameSir G7 Pro", 0x0B),
+];
+
 pub fn supports(vid: u16, pid: u16) -> bool {
-    vid == VID && matches!(pid, CABLE | RECEIVER | STATUS_PAD)
+    vid == VID && (pid == STATUS_PAD || PADS.iter().any(|p| p.0 == pid))
 }
 
 fn battery(report: &[u8]) -> Option<(i32, bool)> {
@@ -32,10 +58,10 @@ fn battery(report: &[u8]) -> Option<(i32, bool)> {
     Some((i32::from(report[36]), report[35] & 1 != 0))
 }
 
-fn query(c: &HidColl) -> Option<(i32, bool)> {
+fn query(c: &HidColl, command: u8) -> Option<(i32, bool)> {
     let device = HidDev::open(c)?;
     device.flush();
-    if !device.write(&[0x0F, 0xF2]) {
+    if !device.write(&[0x0F, command]) {
         return None;
     }
     let end = Deadline::in_ms(600);
@@ -83,7 +109,7 @@ fn poll_status_pad(ctx: &mut PollContext) {
 
 pub fn poll(ctx: &mut PollContext) {
     poll_status_pad(ctx);
-    for (pid, via) in [(CABLE, "USB cable"), (RECEIVER, "2.4 GHz receiver")] {
+    for (pid, cable, name, command) in PADS {
         if ctx.is_claimed(VID, pid) {
             continue;
         }
@@ -93,13 +119,13 @@ pub fn poll(ctx: &mut PollContext) {
         }
         let mut status = DeviceStatus {
             key: format!("gamesir:{pid:04X}"),
-            name: "GameSir G7 Pro 8K".into(),
+            name: name.into(),
             kind: DeviceKind::Gamepad,
-            via: via.into(),
+            via: if cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
             hw: Some((VID, pid)),
             ..Default::default()
         };
-        if let Some((percent, charging)) = colls.iter().find_map(query) {
+        if let Some((percent, charging)) = colls.iter().find_map(|c| query(c, command)) {
             status.percent = percent;
             status.charging = charging;
         } else {

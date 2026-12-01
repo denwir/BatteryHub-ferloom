@@ -24,7 +24,8 @@ use crate::hid::{self, HidColl, HidDev};
 use crate::util::{Deadline, hex4, sleep_ms};
 
 const VID: u16 = 0x3837;
-const RECEIVERS: [u16; 5] = [0x1014, 0x1018, 0x1016, 0x102C, 0x102D];
+/// 101C / 101D (V7 Pro): the same frame in battery-hub's table of M HUB's newer mice.
+const RECEIVERS: [u16; 7] = [0x1014, 0x1018, 0x1016, 0x102C, 0x102D, 0x101C, 0x101D];
 const CABLE: u16 = 0x4028;
 const REPORT: u8 = 0x4D;
 const CMD_INFO: u16 = 0x0900;

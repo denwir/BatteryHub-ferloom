@@ -38,6 +38,8 @@ pub const COPY_HELLO: usize = 3;
 /// To the taskbar program: forget the (disconnected) device whose key is the data: its
 /// measurements, settings and entry.
 pub const COPY_DELETE: usize = 4;
+/// Explicit acknowledgement of deletion. Older taskbar builds returned 1 even when refusing it.
+pub const COPY_DELETED: usize = 2;
 /// To the taskbar program: remove the device's custom icon and use the built-in one again.
 pub const COPY_RESET_ICON: usize = 5;
 /// The taskbar program's hidden main window.
@@ -179,18 +181,23 @@ pub fn delete_question(name: &str) -> String {
 
 /// Forgets a device: through the taskbar program (it owns the history and the device list), or in
 /// the history file and the settings when it does not run.
-fn delete_device(from: HWND, key: &str) {
-    if send_to_taskbar(from, COPY_DELETE, key.as_bytes()) || taskbar_window().is_some() {
-        return;
+fn delete_device(from: HWND, key: &str) -> bool {
+    if let Some(main) = taskbar_window() {
+        return request_taskbar(main, from, COPY_DELETE, key.as_bytes()) == Some(COPY_DELETED);
     }
     let path = history::History::path(EDITION);
-    if let Ok(b) = std::fs::read(&path) {
-        let mut h = history::History::decode(&b);
-        if h.remove(key) {
-            let _ = h.save_to(&path);
+    match std::fs::read(&path) {
+        Ok(b) => {
+            let mut h = history::History::decode(&b);
+            if h.remove(key) && h.save_to(&path).is_err() {
+                return false;
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
     }
     crate::settings::forget_device(SETTINGS_KEY, key);
+    true
 }
 
 /// Removes a device's custom icon. The taskbar program owns the setting and its image cache, so
@@ -217,8 +224,14 @@ fn taskbar_window() -> Option<HWND> {
 
 fn send_to_taskbar(from: HWND, kind: usize, data: &[u8]) -> bool {
     let Some(main) = taskbar_window() else { return false };
+    request_taskbar(main, from, kind, data).is_some()
+}
+
+fn request_taskbar(main: HWND, from: HWND, kind: usize, data: &[u8]) -> Option<usize> {
     let cds = COPYDATASTRUCT { dwData: kind, cbData: data.len() as u32, lpData: data.as_ptr() as *mut c_void };
-    unsafe { SendMessageTimeoutW(main, WM_COPYDATA, WPARAM(from.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 2000, None).0 != 0 }
+    let mut result = 0;
+    let sent = unsafe { SendMessageTimeoutW(main, WM_COPYDATA, WPARAM(from.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut result)).0 };
+    (sent != 0).then_some(result)
 }
 
 /// Deletes a device's measurements: through the taskbar program (it owns the history), or in the
@@ -436,7 +449,7 @@ struct Dash {
     overlay: Option<Buffer>,
     status: DeviceStatus,
     reported: String,
-    /// Every connected device (status, reported name), in strip order: the device bar.
+    /// Current and previously seen devices (status, reported name), in strip order.
     devices: Vec<(DeviceStatus, String)>,
     series: Vec<Point>,
     /// Earbuds: each bud's own history (empty otherwise).
@@ -466,6 +479,35 @@ fn with<R>(f: impl FnOnce(&mut Dash) -> R) -> Option<R> {
 }
 
 impl Dash {
+    fn new(hwnd: HWND, status: DeviceStatus, reported: String, theme: Theme, s: f32, tab: usize) -> Self {
+        Self {
+            hwnd,
+            theme,
+            s,
+            fonts: Fonts::default(),
+            base: None,
+            dirty: true,
+            overlay: None,
+            devices: vec![(status.clone(), reported.clone())],
+            status,
+            reported,
+            series: Vec::new(),
+            series_l: Vec::new(),
+            series_r: Vec::new(),
+            stats: Stats::default(),
+            tab,
+            range: 1,
+            underline: Tween::new(0.0),
+            underline_w: Tween::new(0.0),
+            reveal: Tween::new(0.0),
+            hits: Hits::default(),
+            hover: None,
+            tracking: false,
+            charts: Vec::new(),
+            mouse: None,
+        }
+    }
+
     fn px(&self, v: f32) -> i32 {
         (v * self.s).round() as i32
     }
@@ -573,11 +615,12 @@ impl Dash {
             1 => self.history_tab(&mut b, pad, y, w, h),
             _ => self.stats_tab(&mut b, pad, y, w, h),
         }
+        self.device_tooltip(&mut b, pad, w);
         self.base = Some(b);
         self.dirty = false;
     }
 
-    /// Every connected device as a chip (icon and the start of its name); the shown one is marked.
+    /// Every device as a chip, with separate styles for the selected and disconnected devices.
     /// Returns the y where the header starts.
     fn device_bar(&mut self, b: &mut Buffer, pad: i32, w: i32) -> i32 {
         let t = self.theme;
@@ -585,6 +628,7 @@ impl Dash {
         let f = self.fonts.get(self.px(13.0), 400, Face::Text);
         let fsel = self.fonts.get(self.px(13.0), 600, Face::Text);
         let gf = self.fonts.get(self.px(15.0), 400, Face::Icons);
+        let offline_color = if t.dark { crate::ui::rgb(230, 179, 101) } else { t.orange };
         let mut list = self.devices.clone();
         if !list.iter().any(|(s, _)| s.key == self.status.key) {
             list.push((self.status.clone(), self.reported.clone()));
@@ -593,8 +637,10 @@ impl Dash {
         let (mut x, mut y) = (pad, y);
         for (i, (s, _)) in list.iter().enumerate() {
             let sel = s.key == self.status.key;
+            let offline = !sel && !s.connected;
+            let marker_room = if offline { self.px(18.0) } else { 0 };
             let label = short_name(&s.name);
-            let cw = (b.measure(&label, fsel).cx + self.px(46.0)).min(w - 2 * pad);
+            let cw = (b.measure(&label, fsel).cx + self.px(46.0) + marker_room).min(w - 2 * pad);
             if x + cw > w - pad && x > pad {
                 x = pad;
                 y += h + self.px(8.0);
@@ -606,7 +652,14 @@ impl Dash {
             } else {
                 t.card
             };
-            b.card(x as f32, y as f32, cw as f32, h as f32, (h / 2) as f32, fill, if sel { gui::mix(t.stroke, t.accent, 0.6) } else { t.stroke });
+            let stroke = if sel {
+                gui::mix(t.stroke, t.accent, 0.6)
+            } else if offline {
+                gui::mix(t.stroke, offline_color, if t.dark { 0.41 } else { 0.6 })
+            } else {
+                t.stroke
+            };
+            b.card(x as f32, y as f32, cw as f32, h as f32, (h / 2) as f32, fill, stroke);
             let ic = if sel { t.accent } else { t.dim };
             let icon_r = rect(x + self.px(10.0), y, self.px(22.0), h);
             if s.kind == DeviceKind::Earbuds {
@@ -624,13 +677,58 @@ impl Dash {
             } else {
                 t.dim
             };
-            b.text(&label, if sel { fsel } else { f }, c, rect(x + self.px(34.0), y, cw - self.px(40.0), h), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            b.text(&label, if sel { fsel } else { f }, c, rect(x + self.px(34.0), y, cw - self.px(40.0) - marker_room, h), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            if offline {
+                let (cx, cy) = ((x + cw - self.px(14.0)) as f32, y as f32 + h as f32 / 2.0);
+                let r = 4.5 * self.s;
+                let d = r * std::f32::consts::FRAC_1_SQRT_2;
+                b.arc(cx, cy, r, self.s, 1.0, offline_color, 1.0);
+                b.line(cx - d, cy + d, cx + d, cy - d, self.s, offline_color, 1.0);
+            }
             if list.len() > 1 {
                 self.hits.add(rect(x, y, cw, h), ID_DEVICE + i as u32);
             }
             x += cw + self.px(8.0);
         }
         y + h + self.px(18.0)
+    }
+
+    fn device_tooltip_target(&self, hit: Option<u32>) -> Option<u32> {
+        let id = hit?;
+        let i = id.checked_sub(ID_DEVICE)?;
+        let (s, _) = self.devices.get(i as usize)?;
+        (!s.connected && s.key != self.status.key).then_some(id)
+    }
+
+    fn device_tooltip(&mut self, b: &mut Buffer, pad: i32, w: i32) {
+        let hit = self.mouse.and_then(|m| self.hits.at(m.x, m.y));
+        let Some(id) = self.device_tooltip_target(hit) else { return };
+        let Some(chip) = self.hits.rect_of(id) else { return };
+        let label = tr("Disconnected");
+        let f = self.fonts.get(self.px(12.0), 400, Face::Text);
+        let size = b.measure(&label, f);
+        let (width, height) = (size.cx + self.px(16.0), size.cy + self.px(8.0));
+        let (x, y) = (chip.left.min(w - pad - width), chip.bottom + self.px(4.0));
+        let t = self.theme;
+        b.card(x as f32, y as f32, width as f32, height as f32, 4.0 * self.s, t.card_hover, t.stroke);
+        b.text(&label, f, t.text, rect(x, y, width, height), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    /// Updates the pointer and returns whether hover feedback requires repainting the base buffer.
+    fn update_pointer(&mut self, mouse: Option<POINT>) -> bool {
+        let previous_hover = self.hover;
+        let previous_mouse = self.mouse;
+        let hit = mouse.and_then(|m| self.hits.at(m.x, m.y));
+        self.hover = hit;
+        self.mouse = mouse;
+        let chart_entry_or_exit = (hit.is_none() && is_chart(previous_hover)) || (previous_hover.is_none() && is_chart(hit));
+        if hit != previous_hover && (mouse.is_none() || !chart_entry_or_exit) {
+            return true;
+        }
+        // A status update can move a chip under the stationary pointer. The tooltip is painted
+        // against the latest layout, so use that same layout for the previous pointer position.
+        let previous_hit = previous_mouse.and_then(|m| self.hits.at(m.x, m.y));
+        self.device_tooltip_target(previous_hit) != self.device_tooltip_target(hit)
     }
 
     fn header(&mut self, b: &mut Buffer, pad: i32, top: i32, w: i32) -> i32 {
@@ -1460,12 +1558,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                         d.tracking = TrackMouseEvent(&mut tme).is_ok();
                     }
-                    let h = d.hits.at(x, y);
                     let was = d.hover;
-                    d.hover = h;
-                    d.mouse = Some(POINT { x, y });
-                    if h != was && (was.is_some_and(|i| !is_chart(Some(i))) || h.is_some_and(|i| !is_chart(Some(i))) || is_chart(was) && is_chart(h)) {
-                        // A button's hover tint changed: repaint everything (rare).
+                    let redraw = d.update_pointer(Some(POINT { x, y }));
+                    let h = d.hover;
+                    if redraw {
                         d.invalidate();
                     } else if is_chart(h) || is_chart(was) {
                         // Only the crosshair moved: base stays, the chart area is drawn again.
@@ -1479,8 +1575,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0x02A3 /* WM_MOUSELEAVE */ => {
                 with(|d| {
                     d.tracking = false;
-                    d.mouse = None;
-                    if d.hover.take().is_some() {
+                    if d.update_pointer(None) {
                         d.invalidate();
                     }
                 });
@@ -1543,8 +1638,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                 &HSTRING::from(tr("Delete device")),
                                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                             );
-                            if answer == IDYES {
-                                delete_device(hwnd, &s.key);
+                            if answer == IDYES && delete_device(hwnd, &s.key) {
                                 // Another device, or close when it was the only one.
                                 let next = with(|d| {
                                     d.devices.retain(|(o, _)| o.key != s.key);
@@ -1721,32 +1815,7 @@ pub fn run_standalone(args: &[String]) {
         let theme = Theme::current();
         gui::style_frame(hwnd, &theme);
         let s = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-        let mut d = Dash {
-            hwnd,
-            theme,
-            s,
-            fonts: Fonts::default(),
-            base: None,
-            dirty: true,
-            overlay: None,
-            devices: vec![(status.clone(), reported.clone())],
-            status,
-            reported,
-            series: Vec::new(),
-            series_l: Vec::new(),
-            series_r: Vec::new(),
-            stats: Stats::default(),
-            tab,
-            range: 1,
-            underline: Tween::new(0.0),
-            underline_w: Tween::new(0.0),
-            reveal: Tween::new(0.0),
-            hits: Hits::default(),
-            hover: None,
-            tracking: false,
-            charts: Vec::new(),
-            mouse: None,
-        };
+        let mut d = Dash::new(hwnd, status, reported, theme, s, tab);
         d.load_history();
         d.reveal.go(1.0, 550.0);
         DASH.with(|c| *c.borrow_mut() = Some(d));
@@ -1776,6 +1845,88 @@ fn shown_detail(detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tooltip_is_erased_when_the_pointer_leaves_a_chip_that_expanded_under_it() {
+        let (pad, width) = (28, 400);
+        let theme = Theme::dark();
+        for destination in [Some(POINT { x: width - pad, y: 0 }), None] {
+            let selected = DeviceStatus { key: "selected".into(), name: "Selected mouse".into(), connected: true, ..Default::default() };
+            let other = DeviceStatus { key: "other".into(), name: "Other mouse".into(), connected: true, ..Default::default() };
+            let mut d = Dash::new(HWND::default(), selected, String::new(), theme, 1.0, 0);
+            d.devices.push((other, String::new()));
+            let mut b = Buffer::new(width, 140).unwrap();
+            d.device_bar(&mut b, pad, width);
+            let connected = d.hits.rect_of(ID_DEVICE + 1).unwrap();
+            let stationary_pointer = POINT { x: connected.right + 4, y: connected.top + 17 };
+            assert!(!d.update_pointer(Some(stationary_pointer)));
+            assert_eq!(d.hover, None);
+
+            d.devices[1].0.connected = false;
+            d.hits.clear();
+            b.clear(theme.bg);
+            d.device_bar(&mut b, pad, width);
+            let without_tooltip = b.px().to_vec();
+            d.device_tooltip(&mut b, pad, width);
+            assert!(&*b.px() != without_tooltip.as_slice(), "the chip expanded under the stationary pointer");
+
+            assert!(d.update_pointer(destination), "leaving the chip must repaint even when the cached hover was empty");
+            b.px().copy_from_slice(&without_tooltip);
+            d.device_tooltip(&mut b, pad, width);
+            assert!(&*b.px() == without_tooltip.as_slice(), "the tooltip is gone after repainting");
+        }
+    }
+
+    #[test]
+    fn disconnected_chips_reserve_marker_space_and_still_fit_the_device_bar() {
+        let status = |key: &str, connected, asleep| DeviceStatus {
+            key: key.into(),
+            name: "Mouse device".into(),
+            kind: DeviceKind::Mouse,
+            connected,
+            asleep,
+            ..Default::default()
+        };
+        for (theme, scale) in [(Theme::dark(), 1.0), (Theme::light(), 1.5)] {
+            let mut d = Dash::new(HWND::default(), status("selected", false, false), String::new(), theme, scale, 0);
+            d.devices.push((status("sleeping", true, true), String::new()));
+            d.devices.push((status("offline", false, false), String::new()));
+            let pad = d.px(28.0);
+            let width = d.px(280.0);
+            let mut b = Buffer::new(width, d.px(160.0)).unwrap();
+            let draw = |d: &mut Dash, b: &mut Buffer| {
+                d.hits.clear();
+                b.clear(theme.bg);
+                d.device_bar(b, pad, width);
+                [ID_DEVICE, ID_DEVICE + 1, ID_DEVICE + 2].map(|id| d.hits.rect_of(id).unwrap())
+            };
+            let [selected, sleeping, offline] = draw(&mut d, &mut b);
+            let chip_width = |r: RECT| r.right - r.left;
+            assert_eq!(chip_width(selected), chip_width(sleeping));
+            assert_eq!(chip_width(offline), chip_width(sleeping) + d.px(18.0));
+            assert_eq!(offline.left, pad);
+            assert!(offline.top > sleeping.top && offline.right <= width - pad);
+            let marker = POINT { x: offline.right - d.px(14.0), y: offline.top + d.px(17.0) };
+            assert_eq!(d.hits.at(marker.x, marker.y), Some(ID_DEVICE + 2));
+            let without_tooltip = b.px().to_vec();
+            d.mouse = Some(marker);
+            d.device_tooltip(&mut b, pad, width);
+            assert!(&*b.px() != without_tooltip.as_slice(), "hovering a disconnected chip shows its tooltip");
+
+            d.status = d.devices[2].0.clone();
+            let [previously_selected, _, now_selected] = draw(&mut d, &mut b);
+            assert_eq!(chip_width(previously_selected), chip_width(offline));
+            assert_eq!(chip_width(now_selected), chip_width(selected));
+            let without_tooltip = b.px().to_vec();
+            d.mouse = Some(POINT { x: now_selected.left + d.px(14.0), y: now_selected.top + d.px(17.0) });
+            d.device_tooltip(&mut b, pad, width);
+            assert!(&*b.px() == without_tooltip.as_slice(), "hovering the selected chip leaves the buffer unchanged");
+
+            d.devices[0].0.connected = true;
+            let [reconnected, _, _] = draw(&mut d, &mut b);
+            assert_eq!(chip_width(reconnected), chip_width(selected));
+        }
+    }
 
     #[test]
     fn device_information_fits_builtin_translations_at_narrow_widths() {

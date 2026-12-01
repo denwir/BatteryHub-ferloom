@@ -149,8 +149,33 @@ fn poll_3106(ctx: &mut PollContext) {
     ctx.add(s, VID, ULTIMATE_WIRED);
 }
 
+/// The Ultimate 2C's X-input dongle (310A): the Ultimate 2's read on its vendor channel, which the
+/// original C++ BatteryHub asks every 8BitDo pad that has one. Nobody has confirmed it on a 2C, so
+/// the pad is listed only when the dongle answers.
+const ULTIMATE_2C: u16 = 0x310A;
+
+fn poll_2c_dongle(ctx: &mut PollContext) {
+    if ctx.is_claimed(VID, ULTIMATE_2C) {
+        return;
+    }
+    let colls = ctx.find(VID, ULTIMATE_2C, |c| c.page() == 0xFF7A && c.usage() == 0x0001 && c.in_len() as usize == LEN && c.out_len() as usize == LEN);
+    let Some(percent) = colls.iter().find_map(|c| HidDev::open(c)?.ask(&REQUEST, REPLY_MS, parse)) else { return };
+    let s = DeviceStatus {
+        key: "8bitdo:310a".into(),
+        name: "8BitDo Ultimate 2C Wireless".into(),
+        kind: DeviceKind::Gamepad,
+        via: "2.4 GHz receiver".into(),
+        percent,
+        hw: Some((VID, ULTIMATE_2C)),
+        grace_sec: 600,
+        ..Default::default()
+    };
+    ctx.add(s, VID, ULTIMATE_2C);
+}
+
 pub fn poll(ctx: &mut PollContext) {
     poll_dinput(ctx);
+    poll_2c_dongle(ctx);
     poll_3c(ctx);
     poll_3106(ctx);
     if ctx.is_claimed(VID, PID) {

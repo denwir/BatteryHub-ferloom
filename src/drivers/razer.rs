@@ -3,7 +3,7 @@
 //!   [6] command class  [7] command id  [8..87] arguments  [88] crc (xor of 2..87)  [89] reserved
 //! Battery: class 07 id 80 -> args[1] = 0..255. Charging: class 07 id 84 -> args[1] = 1.
 //! Reference: OpenRazer.
-use crate::device::{DeviceKind, DeviceStatus, PollContext};
+use crate::device::{DeviceKind, DeviceStatus, DpiState, PollContext};
 use crate::hid::{self, HidColl, HidDev};
 use crate::util::{clamp100, guess_kind, hex4, sleep_ms};
 
@@ -25,6 +25,12 @@ enum Rz {
 }
 
 fn command(d: &HidDev, tid: u8, cls: u8, id: u8, size: u8) -> (Rz, Vec<u8>) {
+    command_args(d, tid, cls, id, size, &[])
+}
+
+/// One transaction; `args` go into the report's argument area (bytes 8..88). The response's
+/// argument area is returned on success.
+fn command_args(d: &HidDev, tid: u8, cls: u8, id: u8, size: u8, args: &[u8]) -> (Rz, Vec<u8>) {
     let mut rep = vec![0u8; 91]; // [0] = report id 0, then the 90-byte report
     {
         let r = &mut rep[1..];
@@ -32,6 +38,8 @@ fn command(d: &HidDev, tid: u8, cls: u8, id: u8, size: u8) -> (Rz, Vec<u8>) {
         r[5] = size;
         r[6] = cls;
         r[7] = id;
+        let n = args.len().min(80);
+        r[8..8 + n].copy_from_slice(&args[..n]);
         let crc = r[2..88].iter().fold(0u8, |a, b| a ^ b);
         r[88] = crc;
     }
@@ -91,6 +99,110 @@ fn kind(colls: &[HidColl], vid: u16, pid: u16, name: &str) -> DeviceKind {
     if k != DeviceKind::Other { k } else { guess_kind(name) }
 }
 
+/// A DPI write is running: the hover card and the DPI dialog share this, one write at a time.
+pub static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reads the DPI stage table (mouse class 04, command 86): args[1] = active stage token,
+/// args[2] = stage count, and from args[3] on 7 bytes per stage: token, X (2, big endian),
+/// Y (2, big endian), 2 reserved. Values are kept as X (X = Y on every Razer mouse seen).
+fn dpi_read(d: &HidDev, tid: u8) -> Option<DpiState> {
+    let (r, a) = command_args(d, tid, 0x04, 0x86, 0x02, &[0]);
+    if r != Rz::Ok || a.len() < 3 {
+        return None;
+    }
+    let active_token = a[1];
+    let count = a[2] as usize;
+    if !(1..=5).contains(&count) || a.len() < 3 + 7 * count {
+        return None;
+    }
+    let mut stages = Vec::with_capacity(count);
+    for i in 0..count {
+        let b = &a[3 + 7 * i..3 + 7 * (i + 1)];
+        let x = u16::from_be_bytes([b[1], b[2]]);
+        let y = u16::from_be_bytes([b[3], b[4]]);
+        if !(100..=20000).contains(&x) || !(100..=20000).contains(&y) {
+            return None;
+        }
+        stages.push((b[0], x));
+    }
+    let active = stages.iter().position(|s| s.0 == active_token)?;
+    Some(DpiState { active, stages })
+}
+
+/// Writes the whole stage table back (class 04, command 06): storage 1 saves it on the mouse.
+/// The active token in it is the stage the mouse switches to, so this both picks a stage and
+/// applies a changed value of the stage in use.
+fn dpi_write(d: &HidDev, tid: u8, st: &DpiState) -> bool {
+    if st.stages.is_empty() || st.active >= st.stages.len() {
+        return false;
+    }
+    let mut a = vec![1u8, st.stages[st.active].0, st.stages.len() as u8];
+    for (id, v) in &st.stages {
+        a.push(*id);
+        a.extend_from_slice(&v.to_be_bytes());
+        a.extend_from_slice(&v.to_be_bytes());
+        a.push(0);
+        a.push(0);
+    }
+    let (r, _) = command_args(d, tid, 0x04, 0x06, 0x02, &a);
+    r == Rz::Ok
+}
+
+/// Candidate transaction ids for a product (the battery command's list).
+fn tids_for(pid: u16) -> Vec<u8> {
+    let kb = keyboard_battery_tid(pid);
+    if kb != 0 { vec![kb] } else { vec![0x1F, 0x3F, 0xFF, 0x08, 0x9F] }
+}
+
+/// Finds the 91-byte feature collection of `vid:pid`, its transaction id, and its DPI table.
+fn open_dpi(vid: u16, pid: u16) -> Option<(HidDev, u8, DpiState)> {
+    for c in hid::enum_hid() {
+        if c.vid != vid || c.pid != pid || c.feat_len() != 91 {
+            continue;
+        }
+        let Some(d) = HidDev::open_feature_only(&c) else { continue };
+        for t in tids_for(pid) {
+            if let Some(st) = dpi_read(&d, t) {
+                return Some((d, t, st));
+            }
+        }
+    }
+    None
+}
+
+/// Reads the stages without changing anything (the dialog starts from them).
+pub fn read_dpi(vid: u16, pid: u16) -> Option<DpiState> {
+    open_dpi(vid, pid).map(|(_, _, st)| st)
+}
+
+/// Makes `slot` the stage the mouse is on (left-click on the card's chip).
+pub fn set_dpi_stage(vid: u16, pid: u16, slot: usize) -> Option<DpiState> {
+    let (d, tid, mut st) = open_dpi(vid, pid)?;
+    if slot >= st.stages.len() {
+        return None;
+    }
+    st.active = slot;
+    if !dpi_write(&d, tid, &st) {
+        return None;
+    }
+    dpi_read(&d, tid)
+}
+
+/// Changes the DPI of `slot` and writes the table back. On the stage in use the new value takes
+/// effect at once (the write keeps it active); on another stage the mouse keeps its stage.
+pub fn set_dpi_value(vid: u16, pid: u16, slot: usize, value: u16) -> Option<DpiState> {
+    if !(100..=20000).contains(&value) {
+        return None;
+    }
+    let (d, tid, mut st) = open_dpi(vid, pid)?;
+    let s = st.stages.get_mut(slot)?;
+    s.1 = value;
+    if !dpi_write(&d, tid, &st) {
+        return None;
+    }
+    dpi_read(&d, tid)
+}
+
 pub fn poll(ctx: &mut PollContext) {
     let first = ctx.out.len();
     for (vid, pid) in ctx.products(0x1532) {
@@ -130,6 +242,8 @@ pub fn poll(ctx: &mut PollContext) {
                 if r == Rz::Ok {
                     s.charging = ch[1] == 1;
                 }
+                // Mice keep their DPI stages on board; keyboards and headsets do not answer.
+                s.dpi = dpi_read(&d, tid);
             }
             // Cable + receiver can report the same device; keep a live reading over an offline one.
             if let Some(e) = ctx.out[first..].iter_mut().find(|o| o.name == s.name) {

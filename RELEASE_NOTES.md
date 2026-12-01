@@ -1,4 +1,4 @@
-# BatteryHub v2.2 (Rust)
+# BatteryHub v2.3.1 (Rust)
 
 An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor). All credit for the original idea, look and device protocols goes to the original project.
 
@@ -6,10 +6,46 @@ An ultra-lightweight Rust implementation of BatteryHub for Windows, a recode of 
 
 | File | |
 |---|---|
-| `BatteryHub-Taskbar-Setup-v2.2.exe` | Setup: Install / Update / Uninstall |
+| `BatteryHub-Taskbar-Setup-v2.3.1.exe` | Setup: Install / Update / Uninstall |
 | `SHA256SUMS.txt` | Checksum |
 
 Already installed? Use *Check for updates...* in the right-click menu (v1.1 and later), or run the new setup and click **Update**. Your settings and autostart choice are kept.
+
+## New in v2.3.1
+
+### Fixed
+
+- **CPU temperature** showed a constant 17 °C on boards that expose a single fixed thermal zone. A zone below 25 °C, or one that never changes for 10 minutes, is no longer taken for the processor, so the CPU temperature simply does not show there (many desktops give Windows no processor temperature).
+
+### Added
+
+- **Ring style and temperatures:** switching a temperature on no longer takes the processor's ring away. The load keeps its ring and the temperature gets a ring of its own, filled from 0 to 100 °C (red from 80 °C), with the reading beside it.
+
+## New in v2.3
+
+### Added
+
+- **Razer mice: DPI on the hover card.** The mouse's on-board stages show as chips with the one in use highlighted; a left click switches to a stage, a right click → *Modify DPI* edits its value (100–20000, stored on the mouse). By [gyq180](https://github.com/gyq180), tried on a Viper Ultimate.
+- **CPU and NVIDIA GPU temperatures** (off by default: right-click → *Widget* → *Temperature*), in °C or °F, by [ri-v-al](https://github.com/ri-v-al) (#991).
+- **Bangla (বাংলা)**, by [riyazalsodie](https://github.com/riyazalsodie) (#949): 22 languages now.
+- **Disconnected devices are marked in the dashboard**, by [denwir](https://github.com/denwir) (#960).
+- **More devices**, most of them not tried on hardware here. The full list with ids is in the README.
+  - **Mice:** Orbital Pathfinder V1 ([fadeinflames](https://github.com/fadeinflames), #944), ATK 1K / 8K dongles `373B:10F0` / `10F1`, 163 more ATK / VXE mice ATK's web driver reads (listed once they answer), ATK A9 Pro Max 2.0 NK and VXE R1 SE+ (Nearlink), MCHOSE V7 Pro, Sprime PM1, ASUS ROG Harpe II Ace and the newer ROG mice on their cables, Ninjutso and NANOS ids.
+  - **Keyboards:** ATK A98 Pro ([#581](../../issues/581)), VGN V98Pro V4 (#939) and the other ATK / VGN keyboards ATK's web driver reads, MCHOSE G98 Pro on a SinoWealth receiver ([sanfreewhe](https://github.com/sanfreewhe), #977), NuPhy WH80 and Kick75 IO, ROG Falchion and Falchion RX, SONiX receivers that only answer the device-info read, the CHERRY MX 3.0S "Pokemon" dongle.
+  - **Headsets and audio:** HyperX Cloud Flight 2, Razer Kraken V4, Logitech G325 LIGHTSPEED, MAONO DGM20W ([youSayHello1](https://github.com/youSayHello1), #592).
+  - **Controllers:** GameSir Cyclone 2 (#952), more G7 Pro editions, NovaPro, Tarantula Pro and the Sapjoy pads, 8BitDo Ultimate 2C on its dongle (experimental).
+
+### Fixed
+
+- **Ring style:** a custom icon no longer sits on a square in the device's colour (#967).
+- **`--listen`** writes its report also when a device never answers one of its requests, instead of nothing (#146).
+- **AULA and MCHOSE keyboards** can go to sleep: while nobody has used the PC for 30 s they are no longer asked, and show their last level dimmed (#954).
+- **HECATE G5 Max:** a receiver that stays silent after a restart is woken once per plug-in, as HECATE's own software does (from [byAmios](https://github.com/byAmios), #929).
+- **Windows 10:** the widget sits left of "News and interests" instead of over it (#962; not tried on Windows 10 here).
+- **HyperX Cloud Stinger Core:** the last level is kept when the dongle hands back an old reply (#922).
+- **VXE MAD R:** while charging, the level last read on battery is shown ([stefan1575](https://github.com/stefan1575), #942).
+- **NuPhy keyboards and the VXE X87** show as keyboards over Bluetooth ([3n0tik](https://github.com/3n0tik), #969, #980).
+- From [denwir](https://github.com/denwir) (#958): a phone can show its Phone Link level, *Delete device* removes the row only once it happened, *Ignore devices* applies to the quick read, joining devices keeps the earbuds layout and one history point per moment, and two identical MCHOSE G87 V3 receivers are listed separately.
 
 ## New in v2.2
 

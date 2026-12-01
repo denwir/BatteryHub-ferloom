@@ -22,8 +22,10 @@ use crate::util::{Deadline, hex4};
 
 const VID: u16 = 0x373B;
 const NANO_DONGLE: u16 = 0x1216;
-/// The NANO dongle, and the "ATK A9 PLUS 2.0 NK" id with the same collections (not tried on hardware).
-const IDS: [u16; 2] = [NANO_DONGLE, 0x1263];
+/// The NANO dongle, and the Nearlink ids with the same collections (FF05:0001): the ATK A9 PLUS 2.0 NK
+/// (1263), A9 Pro Max 2.0 NK (1264) and VXE R1 SE+ (12DC), as OpenMouse's ATK catalog lists them
+/// (not tried on hardware).
+const IDS: [u16; 4] = [NANO_DONGLE, 0x1263, 0x1264, 0x12DC];
 pub const CMD_LEVEL: u8 = 0x07;
 pub const CMD_CHARGING: u8 = 0x0F;
 const REPLY_MS: u64 = 700;

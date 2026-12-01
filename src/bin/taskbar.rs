@@ -15,12 +15,12 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use batteryhub::alerts::{self, PlaybackError};
-use batteryhub::cardfx::{BlurScratch, CardBg, CardContent, Layer, compose_card};
-use batteryhub::device::Missing;
+use batteryhub::cardfx::{BlurScratch, CardBg, CardContent, DpiHit, Layer, compose_card};
+use batteryhub::device::{DpiState, Missing, TemperatureUnit};
 use batteryhub::i18n::{n_, tr, trf};
 use batteryhub::settings;
 use batteryhub::stats::fmt_hours;
-use batteryhub::sysmon::Sensor;
+use batteryhub::sysmon::{CPU_TEMPERATURE_LABEL, GPU_TEMPERATURE_LABEL, Sensor, Sources};
 use batteryhub::ui::{self, rgb, split};
 use batteryhub::{DeviceKind, DeviceStatus};
 use windows::Win32::Foundation::{COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -59,7 +59,7 @@ const REGROW_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Opens the menu a notification-area icon asked for (see WM_TRAY).
 const WM_TRAY_MENU: u32 = WM_APP + 32;
-const WM_BTWATCH_DONE: u32 = WM_APP + 33;
+const WM_BTWATCH_DONE: u32 = WM_APP + 34;
 const WM_SYS_DONE: u32 = WM_APP + 30;
 /// A widget changed between its own style and rings for lack of room: draw it again.
 const WM_RESQUEEZE: u32 = WM_APP + 31;
@@ -67,6 +67,8 @@ const WM_RESQUEEZE: u32 = WM_APP + 31;
 const WM_FOREGROUND: u32 = WM_APP + 20;
 /// A background write of the history finished (wparam: 1 = written).
 const WM_HISTORY_SAVED: u32 = WM_APP + 9;
+/// A background DPI write (switch a stage, or change its value) finished.
+const WM_DPI_DONE: u32 = WM_APP + 33;
 // Not exported by the windows crate's WindowsAndMessaging module.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_POLL: usize = 1;
@@ -317,6 +319,10 @@ const ID_VERSIONS: usize = 11;
 const ID_DASHBOARD: usize = 12;
 const ID_COMPACT: usize = 13;
 const ID_SYSTEM_STATS: usize = 14;
+const ID_CPU_TEMPERATURE: usize = 15;
+const ID_GPU_TEMPERATURE: usize = 16;
+const ID_TEMPERATURE_CELSIUS: usize = 17;
+const ID_TEMPERATURE_FAHRENHEIT: usize = 18;
 const _: () = assert!(ID_INTERVAL_BASE > ID_ON_CHANGE && ID_INTERVAL_BASE + INTERVALS.len() <= ID_MONITOR_ALL, "menu ids overlap");
 /// "Show widget on": all monitors, main monitor only, or ID_MONITOR_FIRST + i for one other monitor.
 const ID_MONITOR_ALL: usize = 40;
@@ -384,12 +390,14 @@ const HEIGHT_MAX: i32 = 40;
 const HEIGHT_OFFSETS: [i32; 7] = [-15, -10, -5, 0, 5, 10, 15];
 /// "Language": Windows' language, create a new one, open the folder, or ID_LANG_FIRST + i.
 const ID_LANG_AUTO: usize = 120;
+/// The "Modify DPI" item of a DPI chip's right-click menu.
+const ID_DPI_EDIT: usize = 119;
 const ID_LANG_NEW: usize = 121;
 const ID_LANG_FOLDER: usize = 122;
 const ID_LANG_FIRST: usize = 130;
 const ID_LANG_LAST: usize = 199;
 const _: () = assert!(
-    ID_POSITION_RIGHT < ID_HEIGHT_FIRST && ID_HEIGHT_DOWN < ID_LANG_AUTO && ID_HEIGHT_CUSTOM < ID_LANG_AUTO && ID_LANG_LAST < settings::MENU_BASE,
+    ID_POSITION_RIGHT < ID_HEIGHT_FIRST && ID_HEIGHT_DOWN < ID_DPI_EDIT && ID_DPI_EDIT < ID_LANG_AUTO && ID_HEIGHT_CUSTOM < ID_LANG_AUTO && ID_LANG_LAST < settings::MENU_BASE,
     "menu ids overlap"
 );
 
@@ -588,6 +596,12 @@ struct App {
     card_scrub: Option<(String, u64)>,
     /// Top and bottom of the card's chart (card pixels), to map the mouse to a time.
     card_chart_y: (i32, i32),
+    /// DPI chips of the card being rendered (taken into its CardContent), and the chip under the
+    /// mouse (drawn highlighted).
+    render_dpi_hits: Vec<DpiHit>,
+    card_dpi_hover: Option<usize>,
+    /// The chip menu or the in-place DPI editor is open: the card must not fade out then.
+    card_menu: bool,
     /// Since when the mouse is on neither the strip nor the card: the card closes shortly after,
     /// so the mouse can move from the strip onto it.
     card_away: Option<Instant>,
@@ -691,11 +705,12 @@ struct App {
     /// "Show the icon when no device is connected" turned off: nothing on the strip then, and the
     /// app's own notification-area icon (APP_UID) holds the menu.
     hide_empty: bool,
-    /// "Show CPU, GPU and RAM" on the main widget (default off): a widget of their own.
-    sys_enabled: bool,
-    /// The latest reading of each sensor (CPU, GPU, RAM), and the loads of the last minutes.
+    /// System readings enabled on the main taskbar (default off).
+    sensor_sources: Sources,
+    temperature_unit: TemperatureUnit,
+    /// The latest sensor readings and their separate histories. Temperatures stay in °C.
     sensors: Vec<Sensor>,
-    sensor_log: HashMap<String, VecDeque<u8>>,
+    sensor_log: HashMap<String, VecDeque<i32>>,
     /// Counts the readings: an open sensor card is drawn again for each.
     sensor_seq: u64,
     /// Levels sliding to a new value: the digits (device -> text) and the rings (device -> share).
@@ -837,8 +852,7 @@ struct Look {
     background: bool,
     badges: bool,
     charge_anim: bool,
-    /// "Show CPU, GPU and RAM".
-    sensors: bool,
+    sources: Sources,
     /// "Colour by level".
     level_colors: bool,
     /// Devices and sensors with "Show on the taskbar" turned off.
@@ -846,15 +860,25 @@ struct Look {
 }
 
 /// The registry names of a look's switches.
-const LOOK_VALUES: [&str; 7] = ["WidgetStyle", "CompactWidget", "WidgetBackground", "ConnectionIcons", "ChargingAnimation", "SystemStats", "LevelColors"];
+const LOOK_VALUES: [&str; 9] = [
+    "WidgetStyle", "CompactWidget", "WidgetBackground", "ConnectionIcons", "ChargingAnimation", "SystemStats", "LevelColors", "CpuTemperature", "GpuTemperature",
+];
 
 impl Look {
-    fn switches(&self) -> [bool; 7] {
-        [self.ring, self.compact, self.background, self.badges, self.charge_anim, self.sensors, self.level_colors]
+    fn switches(&self) -> [bool; 9] {
+        [self.ring, self.compact, self.background, self.badges, self.charge_anim, self.sources.loads, self.level_colors, self.sources.cpu_temp, self.sources.gpu_temp]
     }
 
-    fn from_switches([ring, compact, background, badges, charge_anim, sensors, level_colors]: [bool; 7], hidden: HashSet<String>) -> Look {
-        Look { ring, compact, background, badges, charge_anim, sensors, level_colors, hidden }
+    fn from_switches([ring, compact, background, badges, charge_anim, loads, level_colors, cpu_temp, gpu_temp]: [bool; 9], hidden: HashSet<String>) -> Look {
+        Look { ring, compact, background, badges, charge_anim, sources: Sources { loads, cpu_temp, gpu_temp }, level_colors, hidden }
+    }
+
+    fn sensor_enabled(&self, status: &DeviceStatus) -> bool {
+        match (status.kind, status.temp) {
+            (DeviceKind::Cpu, Some(_)) => self.sources.cpu_temp,
+            (DeviceKind::Gpu, Some(_)) => self.sources.gpu_temp,
+            _ => self.sources.loads,
+        }
     }
 }
 
@@ -1197,6 +1221,24 @@ struct Mask {
     w: i32,
     h: i32,
     a: Vec<u8>,
+}
+
+/// Reserve the width of the digits currently displayed, keeping the text against the icon.
+fn sensor_mask(m: Mask, label: &str, font: HFONT, light: bool) -> Mask {
+    let sample: String = label.chars().map(|c| if c.is_ascii_digit() { '8' } else { c }).collect();
+    let template = mask(&sample, font, light);
+    let (w, h) = (m.w.max(template.w), m.h.max(template.h));
+    if (w, h) == (m.w, m.h) {
+        return m;
+    }
+    let mut a = vec![0; (w * h) as usize];
+    let y = (h - m.h) / 2;
+    for row in 0..m.h {
+        let from = (row * m.w) as usize;
+        let to = ((y + row) * w) as usize;
+        a[to..to + m.w as usize].copy_from_slice(&m.a[from..from + m.w as usize]);
+    }
+    Mask { w, h, a }
 }
 
 /// A level's text on its way to a new one, `p` (0 to 1) of the way: the columns that change slide
@@ -1713,10 +1755,16 @@ fn compose_ring(base: &Mask, arc: &Mask, sprite: &batteryhub::custom_icon::Sprit
     px
 }
 
+/// The middle of a ring around a user's icon: the icon's cell places the ring, and nothing of it is
+/// painted, so the image's clear pixels stay clear (#967).
+fn ring_centre(w: i32, h: i32) -> Mask {
+    Mask { w, h, a: vec![0; (w * h).max(0) as usize] }
+}
+
 /// A user's icon inside the battery ring (#476), composed into one full-colour piece.
 fn custom_ring_piece(dev: Option<usize>, path: Option<&str>, d: i32, thick: f32, frac: f32, gap: f32, base_mul: f32, bolt_open: f32, base_color: COLORREF, arc_color: COLORREF, alpha: u32, gap_after: i32) -> Option<Piece> {
     let sprite = batteryhub::custom_icon::load(path?, (d / 2).max(1) as u32)?;
-    let center = Mask { w: sprite.w, h: sprite.h, a: vec![255; (sprite.w * sprite.h) as usize] };
+    let center = ring_centre(sprite.w, sprite.h);
     let (base, mut arc) = ring_masks_with(&center, d, thick, frac, gap, base_mul);
     if bolt_open > 0.0 {
         let bolt = ring_bolt_mask(&center, d, thick, gap, bolt_open);
@@ -2271,13 +2319,8 @@ impl App {
     /// The sensors the widget on `bar` shows, in its order.
     fn sensor_list(&self, bar: HWND) -> Vec<DeviceStatus> {
         let look = self.look_for_bar(bar);
-        if !look.sensors {
-            return Vec::new();
-        }
-        let mut list: Vec<DeviceStatus> = self.sensors.iter().map(|s| s.status.clone()).filter(|s| !look.hidden.contains(&s.key)).collect();
-        let order = self.sensor_layout(bar).order;
-        list.sort_by_key(|s| order.iter().position(|k| *k == s.key).unwrap_or(usize::MAX));
-        list
+        let list = self.sensors.iter().map(|s| &s.status).filter(|s| look.sensor_enabled(s) && !look.hidden.contains(&s.key)).cloned().collect();
+        sensor_rows(list, &self.sensor_layout(bar).order, look.ring)
     }
 
     /// Device `i` of the widget in `strip` (its hit ranges count that way).
@@ -2330,12 +2373,27 @@ impl App {
         self.views.values().any(|v| !v.presence.is_empty())
     }
 
+    fn requested_sources(&self) -> Sources {
+        if self.icons_mode {
+            return Sources::default();
+        }
+        let mut sources = self.sensor_sources;
+        if !self.mirroring {
+            for &(bar, _) in self.mirrors.iter().chain(self.parked.iter()) {
+                let other = self.look_for_bar(bar).sources;
+                sources.loads |= other.loads;
+                sources.cpu_temp |= other.cpu_temp;
+                sources.gpu_temp |= other.gpu_temp;
+            }
+        }
+        sources
+    }
+
     /// Reads the sensors while some widget shows them.
     fn sync_sensor_thread(&mut self) {
-        let on = !self.icons_mode
-            && (self.sys_enabled || self.mirrors.iter().chain(self.parked.iter()).any(|m| self.look_for_bar(m.0).sensors));
-        batteryhub::sysmon::set_enabled(on);
-        if !on {
+        let sources = self.requested_sources();
+        batteryhub::sysmon::set_enabled(sources);
+        if !sources.any() {
             self.sensors.clear();
             self.sensor_log.clear();
         }
@@ -2354,7 +2412,7 @@ impl App {
             bars.extend(self.mirrors.iter().map(|m| m.0));
             // One turned off stays until its sensors have popped out.
             bars.retain(|&b| {
-                self.look_for_bar(b).sensors || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
+                self.look_for_bar(b).sources.any() || self.sensor_strips.iter().any(|m| m.0 == b && self.view(m.1).is_some_and(|v| !v.shown.is_empty()))
             });
         }
         // On the main taskbar a child of it, like the devices' widget: it goes behind a game with
@@ -2669,7 +2727,7 @@ impl App {
                 }
                 continue;
             }
-            if self.ring && d.percent < 0 {
+            if self.ring && d.percent < 0 && d.temp.is_none() {
                 // Ring style without a level: the faint ring alone would read as 0%, so the "?"
                 // (or the coarse level) stands next to it. No filled arc, bolt or power colour.
                 let dpx = px(28.0);
@@ -2694,7 +2752,24 @@ impl App {
                 }
                 continue;
             }
-            if self.ring && d.percent >= 0 {
+            if self.ring && d.percent < 0 && let Some(celsius) = d.temp {
+                // A temperature in ring style: a ring of its own, filled from 0 to 100 °C, and the
+                // reading beside it (the load of the same processor has its own ring).
+                let hot = celsius >= batteryhub::sysmon::HOT_C;
+                let color = if hot { red } else { own };
+                let (dpx, thick) = (px(28.0), (2.5 * s).max(2.0));
+                let icon = device_icon(d, ring_font, light);
+                let (base, arc) = ring_masks_with(&icon, dpx, thick, celsius.clamp(0, 100) as f32 / 100.0, 0.0, 1.0);
+                let mut p = Piece::new(Some(i), base, icon_tint(hot), alpha, px(4.0));
+                p.second = Some((arc, color));
+                p.glow = glow;
+                pieces.push(p);
+                let label = self.temperature_unit.display(f64::from(celsius));
+                let reading = sensor_mask(self.level_mask(&d.key, &label, celsius, text, light), &label, text, light);
+                pieces.push(Piece::new(Some(i), reading, color, alpha, 0));
+                continue;
+            }
+            if self.ring && d.percent >= 0 && d.temp.is_none() {
                 // Ring style: the icon inside a ring filled clockwise to the level. On power the
                 // top segment moves aside (with round ends), the unfilled remainder fades away and
                 // a bolt takes the gap; unplugging plays the same animation backwards.
@@ -2761,6 +2836,25 @@ impl App {
             };
             icon_piece.glow = glow;
             pieces.push(icon_piece);
+            if let Some(celsius) = d.temp {
+                let key = format!("{}/T", d.key);
+                let label = self.temperature_unit.display(f64::from(celsius));
+                let temperature = sensor_mask(self.level_mask(&key, &label, celsius, text, light), &label, text, light);
+                let color = tint(celsius >= batteryhub::sysmon::HOT_C);
+                if d.percent >= 0 {
+                    let label = format!("{}%", d.percent);
+                    let load = sensor_mask(self.level_mask(&d.key, &label, d.percent, text, light), &label, text, light);
+                    if vertical {
+                        let at = load.h;
+                        pieces.push(Piece::split(Some(i), stack_masks(&load, &temperature, px(2.0)), at, true, (fg, color), alpha, 0));
+                        continue;
+                    }
+                    let space = (mask("0 0", text, light).w - mask("00", text, light).w).max(1);
+                    pieces.push(Piece::new(Some(i), load, fg, alpha, space));
+                }
+                pieces.push(Piece::new(Some(i), temperature, color, alpha, 0));
+                continue;
+            }
             // The level is followed immediately by the connection label, then the bolt.
             let gap = if mark || badge_fade > 0.0 { px(2.0) } else { 0 };
             let both = d.buds.filter(|b| d.percent >= 0 && b.left >= 0 && b.right >= 0);
@@ -2783,24 +2877,12 @@ impl App {
                     }
                 }
                 None => {
-                    let t = if !d.level_text.is_empty() && d.percent < 0 {
-                        d.level_text.clone()
-                    } else if d.percent >= 0 {
-                        format!("{}%", d.percent)
-                    } else {
-                        "?".into()
-                    };
                     let color = band_tint(settings::level_band(d, threshold), low);
-                    Piece::new(Some(i), self.level_mask(&d.key, &t, d.percent, text, light), color, alpha, gap)
+                    let level = self.level_mask(&d.key, &d.level(), d.percent, text, light);
+                    Piece::new(Some(i), level, color, alpha, gap)
                 }
             };
             pieces.push(piece);
-            // The system sensors show their temperature beside the load, red when hot.
-            if d.is_system() && d.temp >= 0 {
-                let hot = d.temp >= batteryhub::sysmon::HOT_C;
-                let m = self.level_mask(&format!("{}/T", d.key), &format!("{}°", d.temp), d.temp, text, light);
-                pieces.push(Piece::new(Some(i), m, tint(hot), alpha, 0));
-            }
             if badge_fade > 0.0 {
                 let a = (alpha as f32 * badge_fade).round() as u32;
                 if let Some(b) = badge_piece(Some(i), &d.via, &d.name, d.hw.map(|h| h.0), badge_icon_font, light, a, px(2.0)) {
@@ -3251,7 +3333,16 @@ impl App {
     }
 
     fn main_look(&self) -> Look {
-        Look::from_switches([self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors], self.hidden.clone())
+        Look {
+            ring: self.ring,
+            compact: self.compact,
+            background: self.background,
+            badges: self.connection_icons,
+            charge_anim: self.charge_anim,
+            sources: self.sensor_sources,
+            level_colors: self.level_colors,
+            hidden: self.hidden.clone(),
+        }
     }
 
     /// Whether the widgets of `bar` keep settings of their own.
@@ -3312,7 +3403,7 @@ impl App {
                 if let Some(device) = device {
                     settings::set_hidden(SETTINGS_KEY, device, look.hidden.contains(device));
                 }
-                [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors] = look.switches();
+                self.apply_look(&look);
                 self.hidden = look.hidden;
             }
         }
@@ -3336,12 +3427,22 @@ impl App {
         }
     }
 
+    fn apply_look(&mut self, look: &Look) {
+        self.ring = look.ring;
+        self.compact = look.compact;
+        self.background = look.background;
+        self.connection_icons = look.badges;
+        self.charge_anim = look.charge_anim;
+        self.level_colors = look.level_colors;
+        self.sensor_sources = look.sources;
+    }
+
     /// Draws with the look of one widget, the main one's put back afterwards.
     fn with_look(&mut self, look: &Look, draw: impl FnOnce(&mut App)) {
-        let main = self.main_look().switches();
-        [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors] = look.switches();
+        let main = self.main_look();
+        self.apply_look(look);
         draw(self);
-        [self.ring, self.compact, self.background, self.connection_icons, self.charge_anim, self.sys_enabled, self.level_colors] = main;
+        self.apply_look(&main);
     }
 
     /// `strip` is a sensors' widget.
@@ -4115,7 +4216,7 @@ impl App {
                         let _ = GetWindowRect(rebar, &mut rr);
                         let _ = GetWindowRect(tray, &mut tr);
                         let mut tl = POINT { x: rr.left, y: rr.top };
-                        let mut tp = POINT { x: tr.left, y: tr.top };
+                        let mut tp = POINT { x: tray_start(self.taskbar, tr.left), y: tr.top };
                         let _ = ScreenToClient(self.taskbar, &mut tl);
                         let _ = ScreenToClient(self.taskbar, &mut tp);
                         if tp.x > tl.x {
@@ -4368,7 +4469,7 @@ impl App {
                     && tray_rect.bottom > br.top
             });
             let right = if has_tray {
-                tray_rect.left
+                tray_start(bar, tray_rect.left)
             } else {
                 match FindWindowExW(Some(bar), None, w!("ClockButton"), None) {
                     Ok(clock) if !clock.0.is_null() && IsWindowVisible(clock).as_bool() => {
@@ -4667,7 +4768,8 @@ impl App {
             } else {
                 None
             };
-            let Some(left) = dock.or_else(|| self.widget_left(self.taskbar, bar, tr.left, self.mv.size.cx, self.scale(), &lay)) else {
+            let right = tray_start(self.taskbar, tr.left);
+            let Some(left) = dock.or_else(|| self.widget_left(self.taskbar, bar, right, self.mv.size.cx, self.scale(), &lay)) else {
                 self.forget_room(self.taskbar);
                 return;
             };
@@ -4686,7 +4788,7 @@ impl App {
                 }
             }
             // Not enough room beside the task buttons: rings, else hidden here (see tick).
-            let room = dock.is_some() || self.room_or_squeeze(self.strip, self.taskbar, bar, left, top, self.mv.size.cx, tr.left, self.scale(), &lay);
+            let room = dock.is_some() || self.room_or_squeeze(self.strip, self.taskbar, bar, left, top, self.mv.size.cx, right, self.scale(), &lay);
             self.rooms.borrow_mut().insert(self.taskbar.0 as isize, room);
             if room {
                 self.no_room_since = None;
@@ -4954,7 +5056,7 @@ impl App {
         let h = self.history.points(&d.key);
         let last = self.history.latest(&d.key).map(|p| (p.t, p.level, p.flags));
         let text = format!(
-            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}",
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             card_opts(&d.key),
             d.key,
             d.name,
@@ -4973,10 +5075,13 @@ impl App {
             d.buds,
             d.dock_percent,
             // The buds' own charts.
-            ["#L", "#R"].map(|side| self.history.latest(&format!("{}{side}", d.key)).map(|p| (p.t, p.level, p.flags)))
+            ["#L", "#R"].map(|side| self.history.latest(&format!("{}{side}", d.key)).map(|p| (p.t, p.level, p.flags))),
+            d.dpi,
+            self.card_dpi_hover
         );
         let reading = if d.is_system() { self.sensor_seq } else { 0 };
-        batteryhub::util::fnv1a(&format!("{text}|{reading}|{age:?}")) as u64
+        let temperature = d.temp.map(|celsius| (celsius, self.temperature_unit));
+        batteryhub::util::fnv1a(&format!("{text}|{reading}|{age:?}|{temperature:?}")) as u64
     }
 
     /// The card's content for `d`: from the cache when nothing changed, else drawn again.
@@ -4993,15 +5098,22 @@ impl App {
         let (w, h, px) = self.render_card(d, now, age);
         prof::add(&prof::RENDERS, 1);
         prof::add(&prof::RENDER_US, t0.elapsed().as_micros() as u64);
-        let c = Rc::new(CardContent { sig, key: d.key.clone(), w, h, px, half: std::cell::OnceCell::new() });
+        let c = Rc::new(CardContent {
+            sig,
+            key: d.key.clone(),
+            w,
+            h,
+            px,
+            half: std::cell::OnceCell::new(),
+            dpi_hits: std::mem::take(&mut self.render_dpi_hits),
+        });
         self.card_cache.retain(|o| o.key != d.key);
         self.card_cache.insert(0, c.clone());
         self.card_cache.truncate(2);
         (c, next)
     }
 
-    /// A sensor's card: the load now, the memory behind it (RAM) or the temperature (CPU), and
-    /// the loads of the last five minutes.
+    /// A sensor's card with the current reading and the last five minutes.
     fn render_sensor_card(&mut self, d: &DeviceStatus) -> (i32, i32, Vec<u32>) {
         let s = self.scale();
         let px = |v: f32| (v * s).round() as i32;
@@ -5020,12 +5132,16 @@ impl App {
         cv.draw(&glyph, pad, y + px(2.0), fg, 255);
         cv.draw(&mask(&d.name, name_f, light), pad + px(26.0), y, fg, 255);
         y += px(34.0);
-        let big = mask(&d.level(), big_f, light);
-        cv.draw(&big, pad, y, fg, 255);
-        if d.temp >= 0 {
-            let t = mask(&format!("{} °C", d.temp), name_f, light);
-            let color = if d.temp >= batteryhub::sysmon::HOT_C { ui::low_color(light) } else { dim };
-            cv.draw(&t, pad + big.w + px(14.0), y + big.h - t.h, color, 255);
+        let mut reading_x = pad;
+        if d.percent >= 0 {
+            let load = mask(&format!("{}%", d.percent), big_f, light);
+            cv.draw(&load, reading_x, y, fg, 255);
+            reading_x += load.w + px(12.0);
+        }
+        if let Some(celsius) = d.temp {
+            let temperature = mask(&self.temperature_unit.display(f64::from(celsius)), big_f, light);
+            let color = if celsius >= batteryhub::sysmon::HOT_C { ui::low_color(light) } else { fg };
+            cv.draw(&temperature, reading_x, y, color, 255);
         }
         y += px(40.0);
         if let Some((used, total)) = self.sensors.iter().find(|x| x.status.key == d.key).and_then(|x| x.memory) {
@@ -5042,28 +5158,72 @@ impl App {
         }
         cv.draw(&mask(&tr("Last 5 minutes"), small_f, light), pad, y, dim, 255);
         y += px(22.0);
-        let (x0, x1, chart_h) = (pad, w - pad, px(60.0));
-        let at_y = |load: u8| y + chart_h - chart_h * load.min(100) as i32 / 100;
-        for load in [0, 50, 100] {
-            cv.line(x0, at_y(load), x1, at_y(load), 1, grid);
-        }
+        let combined = d.percent >= 0 && d.temp.is_some();
         let empty = VecDeque::new();
-        let log = self.sensor_log.get(&d.key).unwrap_or(&empty);
-        // Newest at the right end; a full log spans the width.
-        let at_x = |i: usize| x1 - (x1 - x0) * (log.len() - 1 - i) as i32 / (batteryhub::sysmon::LOG_LEN as i32 - 1);
-        let lw = px(2.0).max(1);
-        for (i, pair) in log.iter().zip(log.iter().skip(1)).enumerate() {
-            let (a, b) = (*pair.0, *pair.1);
-            cv.line(at_x(i), at_y(a), at_x(i + 1), at_y(a), lw, line_c);
-            cv.line(at_x(i + 1), at_y(a), at_x(i + 1), at_y(b), lw, line_c);
+        let mut chart = |top: i32, key: &str, units: Option<TemperatureUnit>| {
+            let log = self.sensor_log.get(key).unwrap_or(&empty);
+            let (min, max) = if units.is_some() {
+                (log.iter().copied().min().unwrap_or(0).min(0), log.iter().copied().max().unwrap_or(120).max(120))
+            } else {
+                (0, 100)
+            };
+            // Keep the plot in its source units. Fahrenheit changes the labels by a linear conversion.
+            let levels = [min, (min + max) / 2, max];
+            let labels = (combined || units.is_some()).then(|| {
+                levels.map(|value| {
+                    let label = units.map_or_else(|| format!("{value}%"), |unit| unit.display(f64::from(value)));
+                    mask(&label, small_f, light)
+                })
+            });
+            // Reserve room for either temperature unit so the graph never shifts when the unit changes.
+            let label_width = if units.is_some() {
+                levels.iter().flat_map(|&v| [TemperatureUnit::Celsius, TemperatureUnit::Fahrenheit].map(|unit| unit.display(f64::from(v))))
+                    .map(|label| mask(&label, small_f, light).w).max().unwrap_or(0)
+            } else {
+                labels.as_ref().map_or(0, |masks| masks.iter().map(|m| m.w).max().unwrap_or(0))
+            };
+            let (x0, x1, chart_h) = (pad, w - pad - if label_width > 0 { label_width + px(8.0) } else { 0 }, px(60.0));
+            let span = i64::from(max) - i64::from(min);
+            let at_y = |value: i32| top + chart_h - (i64::from(chart_h) * (i64::from(value) - i64::from(min)) / span) as i32;
+            for (i, value) in levels.into_iter().enumerate() {
+                let y = at_y(value);
+                cv.line(x0, y, x1, y, 1, grid);
+                if let Some(masks) = &labels {
+                    let label = &masks[i];
+                    cv.draw(label, w - pad - label.w, y - label.h / 2, dim, 255);
+                }
+            }
+            // Newest at the right end; a full log spans the width.
+            let at_x = |i: usize| x1 - (x1 - x0) * (log.len() - 1 - i) as i32 / (batteryhub::sysmon::LOG_LEN as i32 - 1);
+            let lw = px(2.0).max(1);
+            for (i, (&a, &b)) in log.iter().zip(log.iter().skip(1)).enumerate() {
+                cv.line(at_x(i), at_y(a), at_x(i + 1), at_y(a), lw, line_c);
+                cv.line(at_x(i + 1), at_y(a), at_x(i + 1), at_y(b), lw, line_c);
+            }
+            let summary_y = top + chart_h + px(10.0);
+            if let Some(&max) = log.iter().max() {
+                let sum = log.iter().map(|&v| i64::from(v)).sum::<i64>();
+                let text = if let Some(unit) = units {
+                    let avg = sum as f64 / log.len() as f64;
+                    trf("Average {level} · highest {max}", &[("level", &unit.display(avg)), ("max", &unit.display(f64::from(max)))])
+                } else {
+                    let avg = sum / log.len() as i64;
+                    trf("Average {level}% · highest {max}%", &[("level", &avg.to_string()), ("max", &max.to_string())])
+                };
+                cv.draw(&mask(&text, small_f, light), pad, summary_y, dim, 255);
+            }
+            summary_y + px(14.0)
+        };
+        if d.percent >= 0 {
+            y = chart(y, &d.key, None);
         }
-        y += chart_h + px(10.0);
-        if let Some(&max) = log.iter().max() {
-            let avg = log.iter().map(|&v| v as u32).sum::<u32>() / log.len() as u32;
-            let text = trf("Average {level}% · highest {max}%", &[("level", &avg.to_string()), ("max", &max.to_string())]);
-            cv.draw(&mask(&text, small_f, light), pad, y, dim, 255);
+        if let Some(key) = batteryhub::sysmon::temperature_key(d.kind).filter(|_| d.temp.is_some()) {
+            if combined {
+                y += px(16.0);
+            }
+            y = chart(y, key, Some(self.temperature_unit));
         }
-        let h = (y + px(14.0) + px(16.0)).min(tall);
+        let h = (y + pad).min(tall);
         cv.px.truncate((w * h) as usize);
         (w, h, cv.px)
     }
@@ -5078,6 +5238,7 @@ impl App {
         }
         let s = self.scale();
         let px = |v: f32| (v * s).round() as i32;
+        self.render_dpi_hits.clear();
         let light = self.light;
         let fg = if light { rgb(0, 0, 0) } else { rgb(255, 255, 255) };
         let dim = if light { rgb(96, 96, 96) } else { rgb(170, 170, 170) };
@@ -5213,10 +5374,45 @@ impl App {
         }
         let via = mask(&line, small_f, light);
         cv.draw(&via, pad, y, dim, 255);
+        // Whatever comes under the connection line starts below the text's real height, not
+        // at a fixed offset: the small font is taller than the old line pitch at some scales.
+        let mut below = y + via.h;
         // The spare battery in the headset's dock, when there is one.
         if let Some(dock) = d.dock_text() {
-            y += px(20.0);
-            cv.draw(&mask(&trf("Dock battery: {dock}", &[("dock", &dock)]), small_f, light), pad, y, dim, 255);
+            let t = mask(&trf("Dock battery: {dock}", &[("dock", &dock)]), small_f, light);
+            y = below + px(2.0);
+            cv.draw(&t, pad, y, dim, 255);
+            below = y + t.h;
+        }
+        // The DPI stages the mouse keeps on board: one chip per stage, the stage in use
+        // highlighted. A left click switches to that stage, a right click changes its DPI.
+        if let Some(dpi) = d.dpi.as_ref().filter(|dpi| d.connected && !d.asleep && !dpi.stages.is_empty()) {
+            let chip_h = px(26.0);
+            y = below + px(8.0);
+            let label = mask(&tr("DPI"), small_f, light);
+            cv.draw(&label, pad, y + (chip_h - label.h) / 2, dim, 255);
+            let first = pad + label.w + px(10.0);
+            let n = dpi.stages.len() as i32;
+            let gap = px(4.0);
+            let chip_w = ((w - pad - first - gap * (n - 1)) / n).clamp(px(30.0), px(56.0));
+            let mut x = first;
+            for (i, (_, v)) in dpi.stages.iter().enumerate() {
+                let active = i == dpi.active;
+                let hovered = !active && self.card_dpi_hover == Some(i);
+                let (bg, tx) = if active {
+                    (accent, if light { rgb(255, 255, 255) } else { rgb(24, 24, 24) })
+                } else if hovered {
+                    (if light { rgb(228, 228, 228) } else { rgb(64, 64, 64) }, fg)
+                } else {
+                    (track, fg)
+                };
+                cv.fill_rrect(x, y, x + chip_w, y + chip_h, px(5.0), bg, 255);
+                let t = mask(&v.to_string(), small_f, light);
+                cv.draw(&t, x + (chip_w - t.w) / 2, y + (chip_h - t.h) / 2, tx, 255);
+                self.render_dpi_hits.push(DpiHit { x0: x, x1: x + chip_w, y0: y, y1: y + chip_h, stage: i });
+                x += chip_w + gap;
+            }
+            y += chip_h + px(10.0);
         }
         if !show_chart {
             // No chart: the card ends under the connection line.
@@ -5225,7 +5421,9 @@ impl App {
             cv.px.truncate((w * h) as usize);
             return (w, h, cv.px);
         }
-        y += px(30.0);
+        // The chip row brings its own trailing gap, so the chart only needs the rest of the
+        // usual distance to sit as close under it as under any other line.
+        y += if self.render_dpi_hits.is_empty() { px(30.0) } else { px(6.0) };
 
         // The last 12 hours, now in the middle, and the next 12 hours as a forecast at the current
         // rate. Earbuds get one chart per bud, the left one over the right one. With the mouse on
@@ -5434,6 +5632,7 @@ impl App {
                 (x, y, (10.0 * self.scale()) as i32 * if y < rc.top { 1 } else { -1 })
             };
             let was_shown = self.card_anim.visible && self.card_anim.showing;
+            self.card_dpi_hover = None;
             let old_key = self.card_anim.content.as_ref().map(|c| c.key.clone());
             let same = was_shown && old_key.as_deref() == Some(d.key.as_str());
             let old = std::mem::take(&mut self.card_anim);
@@ -5570,8 +5769,13 @@ impl App {
     /// TIMER_AWAY: keeps the card while the mouse is on it, and closes it once the mouse has been
     /// on neither the card nor the strip for a moment.
     fn away_step(&mut self) {
-        // A clicked card in the default mode is not bound to the mouse at all.
-        if !closes_when_away(self.card_pinned.is_some(), self.card_dismiss) {
+        // A clicked card in the default mode is not bound to the mouse at all; a chip menu
+        // or the in-place DPI editor keeps it open as well, wherever the mouse is.
+        if !closes_when_away(self.card_pinned.is_some(), self.card_dismiss)
+            || self.card_menu
+            || batteryhub::dpi_inline::is_open()
+        {
+            self.card_away = None;
             return;
         }
         let mut pt = POINT::default();
@@ -5605,6 +5809,12 @@ impl App {
             }
         }
         let (cx, cy) = (pt.x - rc.left, pt.y - rc.top);
+        // Over a DPI chip: highlight it, and leave the chart's hour alone.
+        let slot = content.dpi_hits.iter().find(|h| cx >= h.x0 && cx <= h.x1 && cy >= h.y0 && cy <= h.y1).map(|h| h.stage);
+        self.set_card_dpi_hover(slot);
+        if slot.is_some() {
+            return;
+        }
         let pad = (16.0 * self.card_anim.scale).round() as i32;
         let (x0, x1) = (pad, content.w - pad);
         let (top, bottom) = self.card_chart_y;
@@ -5634,8 +5844,120 @@ impl App {
         }
     }
 
+    /// The DPI chip under the mouse changes: draws the card again with that chip highlighted.
+    fn set_card_dpi_hover(&mut self, hover: Option<usize>) {
+        if self.card_dpi_hover == hover {
+            return;
+        }
+        self.card_dpi_hover = hover;
+        let Some(key) = self.card_anim.content.as_ref().map(|c| c.key.clone()) else { return };
+        let Some(d) = self.devices.get(&key).map(|t| t.status.clone()) else { return };
+        let (content, _) = self.card_content(&d);
+        if self.card_anim.content.as_ref().is_some_and(|c| c.w == content.w && c.h == content.h) {
+            self.card_anim.content = Some(content);
+            if self.card_anim.at.is_none() {
+                self.card_frame(1.0);
+            }
+        }
+    }
+
+    /// The DPI chip under the mouse right now (for the hand cursor).
+    fn card_dpi_cursor(&self) -> bool {
+        let Some(content) = self.card_anim.content.clone() else { return false };
+        if !self.card_anim.showing || content.dpi_hits.is_empty() {
+            return false;
+        }
+        self.card_dpi_slot(&content).is_some()
+    }
+
+    /// The chip under the mouse: (stage, its DPI).
+    fn card_dpi_slot(&self, content: &CardContent) -> Option<(usize, u16)> {
+        let (mut pt, mut rc) = (POINT::default(), RECT::default());
+        unsafe {
+            if GetCursorPos(&mut pt).is_err() || GetWindowRect(self.card, &mut rc).is_err() {
+                return None;
+            }
+        }
+        let (cx, cy) = (pt.x - rc.left, pt.y - rc.top);
+        let stage = content.dpi_hits.iter().find(|h| cx >= h.x0 && cx <= h.x1 && cy >= h.y0 && cy <= h.y1)?.stage;
+        let dpi = self.devices.get(&content.key)?.status.dpi.as_ref()?;
+        let value = dpi.stages.get(stage)?.1;
+        Some((stage, value))
+    }
+
+    /// Left click on a DPI chip: the mouse switches to that stage.
+    fn card_click(&mut self) {
+        let Some(content) = self.card_anim.content.clone() else { return };
+        let Some((slot, _)) = self.card_dpi_slot(&content) else { return };
+        let Some(d) = self.devices.get(&content.key) else { return };
+        if d.status.dpi.as_ref().map(|s| s.active) == Some(slot) {
+            return;
+        }
+        let Some((vid, pid)) = d.status.hw else { return };
+        if batteryhub::drivers::razer::BUSY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let key = content.key.clone();
+        let main = self.main;
+        batteryhub::window_results::spawn(main, WM_DPI_DONE, move || {
+            let dpi = batteryhub::drivers::razer::set_dpi_stage(vid, pid, slot);
+            batteryhub::drivers::razer::BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
+            (key, dpi)
+        });
+    }
+
+    /// Right click on a DPI chip: its menu ("Modify DPI") opens at the cursor, and choosing it puts
+    /// the in-place editor onto that chip. Returns false when the click was not on a chip (the
+    /// window's own context menu opens then).
+    fn card_right_click(&mut self) -> bool {
+        let Some(content) = self.card_anim.content.clone() else { return false };
+        let Some((slot, value)) = self.card_dpi_slot(&content) else { return false };
+        let Some(d) = self.devices.get(&content.key) else { return false };
+        let Some((vid, pid)) = d.status.hw else { return false };
+        let Some(hit) = content.dpi_hits.iter().find(|h| h.stage == slot) else { return false };
+        let (mut pt, mut rc) = (POINT::default(), RECT::default());
+        unsafe {
+            if GetCursorPos(&mut pt).is_err() || GetWindowRect(self.card, &mut rc).is_err() {
+                return false;
+            }
+        }
+        let anchor = RECT { left: rc.left + hit.x0, top: rc.top + hit.y0, right: rc.left + hit.x1, bottom: rc.top + hit.y1 };
+        // The card must stay while the menu is open and while the editor has the keyboard.
+        self.card_menu = true;
+        let chosen = unsafe { show_dpi_menu(self.card) };
+        self.card_menu = false;
+        if !chosen {
+            return true;
+        }
+        batteryhub::dpi_inline::open(self.main, WM_DPI_DONE, vid, pid, slot, value, content.key.clone(), anchor);
+        true
+    }
+
+    /// A DPI write finished: the device shows the stages the mouse reports now.
+    fn on_dpi_done(&mut self, key: String, dpi: Option<DpiState>) {
+        let Some(t) = self.devices.get_mut(&key) else { return };
+        if let Some(dpi) = dpi {
+            t.status.dpi = Some(dpi);
+        }
+        if self.card_anim.content.as_ref().map(|c| c.key.as_str()) != Some(key.as_str()) {
+            return;
+        }
+        let Some(d) = self.devices.get(&key).map(|t| t.status.clone()) else { return };
+        let (content, _) = self.card_content(&d);
+        if self.card_anim.content.as_ref().is_some_and(|c| c.w == content.w && c.h == content.h) {
+            self.card_anim.content = Some(content);
+            if self.card_anim.at.is_none() {
+                self.card_frame(1.0);
+            }
+        }
+    }
+
     /// Fades the card out (then hides it).
     fn hide_card(&mut self) {
+        // The in-place DPI editor sits on the card: it stays until that one is done.
+        if batteryhub::dpi_inline::is_open() {
+            return;
+        }
         if self.card.0.is_null() || !self.card_anim.visible || !self.card_anim.showing {
             return;
         }
@@ -5643,6 +5965,7 @@ impl App {
         if self.card_anim.prev.take().is_some() {
             self.card_frame(1.0);
         }
+        self.card_dpi_hover = None;
         self.card_anim.showing = false;
         self.card_anim.at = Some(Instant::now());
         unsafe {
@@ -5790,7 +6113,7 @@ impl App {
 
     /// The tooltip of notification-area icon `i`.
     fn tip_text(&self, i: usize) -> String {
-        self.visible().get(i).map_or_else(|| tr("BatteryHub: no devices found"), tip_of)
+        self.visible().get(i).map_or_else(|| tr("BatteryHub: no devices found"), |d| tip_of(d, self.temperature_unit))
     }
 
     /// Mouse at (x, y) on a strip: the device under it (along x, or along y on a vertical taskbar).
@@ -5910,7 +6233,7 @@ impl App {
     fn tooltip_on(&mut self, i: usize, strip: HWND, from: i32, to: i32) {
         unsafe {
             ui::set_tooltip_theme(self.tip, !self.light);
-            let text = self.strip_device(strip, i).map_or_else(|| tr("BatteryHub: no devices found"), |d| tip_of(&d));
+            let text = self.strip_device(strip, i).map_or_else(|| tr("BatteryHub: no devices found"), |d| tip_of(&d, self.temperature_unit));
             let mut text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let mut ti = tool_info(self.main, &mut text);
             SendMessageW(self.tip, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&mut ti as *mut _ as isize)));
@@ -6566,9 +6889,9 @@ impl App {
 
     /// "Delete device" in the dashboard: forgets a disconnected device altogether (measurements,
     /// settings and its entry). A device that is connected right now is left alone.
-    fn delete_device(&mut self, key: &str) {
+    fn delete_device(&mut self, key: &str) -> bool {
         if self.devices.get(key).is_some_and(|t| t.status.connected) {
-            return;
+            return false;
         }
         self.devices.remove(key);
         self.order.retain(|k| k != key);
@@ -6584,6 +6907,7 @@ impl App {
         self.paint();
         self.send_to_dashboards();
         dbg_log(&format!("device {key} deleted"));
+        true
     }
 
     /// Devices kept on the taskbar that are not there at start-up: shown dimmed with their last
@@ -6645,7 +6969,7 @@ impl App {
             t.status.name = self.names.get(k).cloned().unwrap_or_else(|| t.reported.clone());
         }
         for s in self.sensors.iter_mut() {
-            s.status.name = self.names.get(&s.status.key).cloned().unwrap_or_else(|| s.status.kind.label_en().to_string());
+            s.status.name = self.names.get(&s.status.key).cloned().unwrap_or_else(|| s.default_name());
         }
         self.card_cache.clear();
         self.paint();
@@ -6961,20 +7285,18 @@ impl App {
     /// The sensors' readings arrived (sysmon.rs): their widgets and an open sensor card are
     /// drawn again.
     fn on_sys_result(&mut self, mut fresh: Vec<Sensor>) {
-        let looks_on = self.sys_enabled || self.mirrors.iter().chain(self.parked.iter()).any(|m| self.look_for_bar(m.0).sensors);
-        if !looks_on {
+        if !self.requested_sources().any() {
             return;
         }
-        let first = self.sensors.is_empty();
+        let first = self.sensors.is_empty() && !fresh.is_empty();
+        self.sensor_log.retain(|key, _| fresh.iter().any(|s| s.status.key == *key));
         for s in fresh.iter_mut() {
-            if let Some(name) = self.names.get(&s.status.key) {
-                s.status.name = name.clone();
-            }
+            s.status.name = self.names.get(&s.status.key).cloned().unwrap_or_else(|| s.default_name());
             let log = self.sensor_log.entry(s.status.key.clone()).or_default();
             if log.len() >= batteryhub::sysmon::LOG_LEN {
                 log.pop_front();
             }
-            log.push_back(s.status.percent.clamp(0, 100) as u8);
+            log.push_back(s.status.temp.unwrap_or(s.status.percent));
         }
         self.sensors = fresh;
         self.sensor_seq += 1;
@@ -6998,6 +7320,8 @@ impl App {
         let hit = self.view(strip).and_then(|v| v.hits.iter().find(|h| self.strip_device(strip, h.2).is_some_and(|d| d.key == key)).copied());
         if let Some((from, to, i)) = hit {
             self.show_card(i, strip, from, to);
+        } else if sensor && !self.sensors.iter().any(|s| s.status.key == key) {
+            self.hide_tip();
         }
     }
 }
@@ -7022,7 +7346,9 @@ impl App {
         self.connection_icons = batteryhub::util::reg_get_dword(SETTINGS_KEY, "ConnectionIcons").unwrap_or(0) != 0;
         settings::ORDER_LOCKED.store(self.lock_order, std::sync::atomic::Ordering::Relaxed);
         self.hide_empty = batteryhub::util::reg_get_dword(SETTINGS_KEY, "HideWhenEmpty").unwrap_or(0) != 0;
-        self.sys_enabled = batteryhub::util::reg_get_dword(SETTINGS_KEY, "SystemStats").unwrap_or(0) != 0;
+        let enabled = |name| batteryhub::util::reg_get_dword(SETTINGS_KEY, name).unwrap_or(0) != 0;
+        self.sensor_sources = Sources { loads: enabled("SystemStats"), cpu_temp: enabled("CpuTemperature"), gpu_temp: enabled("GpuTemperature") };
+        self.temperature_unit = settings::temperature_unit(SETTINGS_KEY);
         self.offset_y = batteryhub::util::reg_get_dword(SETTINGS_KEY, "TaskbarOffsetY").unwrap_or(0) as i32;
         self.background = batteryhub::util::reg_get_dword(SETTINGS_KEY, "WidgetBackground").unwrap_or(0) != 0;
         self.icons_mode = batteryhub::util::reg_get_dword(SETTINGS_KEY, "NotificationIcons").unwrap_or(0) != 0;
@@ -7297,8 +7623,7 @@ fn set_language(code: &str) {
     batteryhub::i18n::set_language(code);
     with_app(|a| {
         a.hide_tip();
-        a.card_cache.clear();
-        a.paint();
+        a.reload_names();
     });
 }
 
@@ -7822,12 +8147,25 @@ unsafe fn choose_icon(owner: HWND) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+/// The right-click menu of one DPI chip: just "Modify DPI". True when it was chosen.
+unsafe fn show_dpi_menu(owner: HWND) -> bool {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return false };
+        let _ = AppendMenuW(menu, MF_STRING, ID_DPI_EDIT, &windows::core::HSTRING::from(tr("Modify DPI")));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, None, owner, None);
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize == ID_DPI_EDIT
+    }
+}
+
 unsafe fn show_menu(from: Option<HWND>) {
     unsafe {
         // One menu at a time. While it is up, `MENU_OPEN` also keeps the widget from popping out
         // (see `place`): a second right-click here would nest menus and leave the flag out of sync.
         let Some(guard) = MenuGuard::enter() else { return };
-        let (main, devices, renamed, hidden, vertical) = with_app(|a| {
+        let (main, devices, renamed, hidden, vertical, units) = with_app(|a| {
             a.hide_tip();
             a.menu_on = from.filter(|h| a.view(*h).is_some()).unwrap_or(a.strip);
             let renamed: HashSet<String> = a.names.keys().cloned().collect();
@@ -7835,13 +8173,13 @@ unsafe fn show_menu(from: Option<HWND>) {
             let bar = a.bar_of(a.menu_on);
             let look = a.look_for_bar(bar);
             let mut devices = a.connected();
-            if look.sensors {
+            if look.sources.any() {
                 let order = a.sensor_layout(bar).order;
-                let mut sensors: Vec<DeviceStatus> = a.sensors.iter().map(|s| s.status.clone()).collect();
+                let mut sensors: Vec<DeviceStatus> = a.sensors.iter().map(|s| &s.status).filter(|s| look.sensor_enabled(s)).cloned().collect();
                 sensors.sort_by_key(|s| order.iter().position(|k| *k == s.key).unwrap_or(usize::MAX));
                 devices.extend(sensors);
             }
-            (a.main, devices, renamed, look.hidden, a.vertical)
+            (a.main, devices, renamed, look.hidden, a.vertical, a.temperature_unit)
         })
         .unwrap_or_default();
         // Known connections that are off now: they can be joined too (#818).
@@ -7859,7 +8197,7 @@ unsafe fn show_menu(from: Option<HWND>) {
             icons.set(menu, ID_DASHBOARD as u32, false, ui::glyph::DASHBOARD);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             // One submenu per device: dashboard, history, statistics, rename and its warnings.
-            settings::append_device_menus(menu, &devices, &off, SETTINGS_KEY, &renamed, &hidden, vertical, &mut icons);
+            settings::append_device_menus(menu, &devices, &off, SETTINGS_KEY, &renamed, &hidden, vertical, units, &mut icons);
             if !devices.is_empty() {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             }
@@ -7949,9 +8287,27 @@ unsafe fn show_menu(from: Option<HWND>) {
                     &windows::core::HSTRING::from(tr("Icons above percentages (narrower)")),
                 );
                 icons.set(widget, ID_COMPACT as u32, false, ui::glyph::SHRINK);
-                let sys = look.sensors;
-                let _ = AppendMenuW(widget, MF_STRING | check(sys), ID_SYSTEM_STATS, &windows::core::HSTRING::from(tr("Show CPU, GPU and RAM")));
+                let _ = AppendMenuW(widget, MF_STRING | check(look.sources.loads), ID_SYSTEM_STATS, &windows::core::HSTRING::from(tr("Show CPU, GPU and RAM")));
                 icons.set(widget, ID_SYSTEM_STATS as u32, false, ui::glyph::CHIP);
+                if let Ok(sub) = CreatePopupMenu() {
+                    ui::MenuIcons::check_or_icon(sub);
+                    for (id, label, on) in [
+                        (ID_CPU_TEMPERATURE, CPU_TEMPERATURE_LABEL, look.sources.cpu_temp),
+                        (ID_GPU_TEMPERATURE, GPU_TEMPERATURE_LABEL, look.sources.gpu_temp),
+                    ] {
+                        let _ = AppendMenuW(sub, MF_STRING | check(on), id, &windows::core::HSTRING::from(tr(label)));
+                        icons.set(sub, id as u32, false, ui::glyph::CHIP);
+                    }
+                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+                    for (id, unit) in [(ID_TEMPERATURE_CELSIUS, TemperatureUnit::Celsius), (ID_TEMPERATURE_FAHRENHEIT, TemperatureUnit::Fahrenheit)] {
+                        let _ = AppendMenuW(sub, MF_STRING, id, &windows::core::HSTRING::from(unit.symbol()));
+                    }
+                    let selected = if units == TemperatureUnit::Fahrenheit { ID_TEMPERATURE_FAHRENHEIT } else { ID_TEMPERATURE_CELSIUS };
+                    let _ = CheckMenuRadioItem(sub, ID_TEMPERATURE_CELSIUS as u32, ID_TEMPERATURE_FAHRENHEIT as u32, selected as u32, MF_BYCOMMAND.0);
+                    let n = GetMenuItemCount(Some(widget));
+                    let _ = AppendMenuW(widget, MF_STRING | MF_POPUP, sub.0 as usize, &windows::core::HSTRING::from(tr("Temperature")));
+                    icons.set(widget, n as u32, true, ui::glyph::CHIP);
+                }
                 if let Ok(sub) = CreatePopupMenu() {
                     let mut checked = ID_POSITION_CUSTOM;
                     for (i, px) in POSITION_OFFSETS.iter().enumerate() {
@@ -8353,7 +8709,23 @@ unsafe fn show_menu(from: Option<HWND>) {
                     with_app(|a| a.set_look(target, None, |l| l.background = !l.background));
                 }
                 ID_SYSTEM_STATS => {
-                    with_app(|a| a.set_look(target, None, |l| l.sensors = !l.sensors));
+                    with_app(|a| a.set_look(target, None, |l| l.sources.loads = !l.sources.loads));
+                }
+                ID_CPU_TEMPERATURE => {
+                    with_app(|a| a.set_look(target, None, |l| l.sources.cpu_temp = !l.sources.cpu_temp));
+                }
+                ID_GPU_TEMPERATURE => {
+                    with_app(|a| a.set_look(target, None, |l| l.sources.gpu_temp = !l.sources.gpu_temp));
+                }
+                id @ (ID_TEMPERATURE_CELSIUS | ID_TEMPERATURE_FAHRENHEIT) => {
+                    let unit = if id == ID_TEMPERATURE_FAHRENHEIT { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius };
+                    with_app(|a| {
+                        if a.temperature_unit != unit && settings::set_temperature_unit(SETTINGS_KEY, unit) {
+                            a.temperature_unit = unit;
+                            a.card_cache.clear();
+                            a.paint_sensors();
+                        }
+                    });
                 }
                 id if (ID_POSITION_FIRST..ID_POSITION_FIRST + POSITION_OFFSETS.len()).contains(&id) => {
                     with_app(|a| a.change_layout(target, true, |l| l.offset = POSITION_OFFSETS[id - ID_POSITION_FIRST]));
@@ -9021,6 +9393,27 @@ const TASKBAR_PARTS: [&str; 16] = [
     "BatteryHub.Taskbar.Strip",
 ];
 
+/// Screen x where the room left of the notification area (from `tray_left`) ends: Windows 10 puts
+/// "News and interests" there, in a window of its own (#962), whose class depends on the build
+/// (DynamicContent1 is the search highlights button, elsewhere on the taskbar).
+/// shortcut: the two classes other tools know of; not tried on Windows 10 here.
+fn tray_start(bar: HWND, tray_left: i32) -> i32 {
+    for class in [w!("ShellFeedsTaskbarViewWindow"), w!("DynamicContent2")] {
+        unsafe {
+            let mut r = RECT::default();
+            if let Ok(feeds) = FindWindowExW(Some(bar), None, class, None)
+                && IsWindowVisible(feeds).as_bool()
+                && GetWindowRect(feeds, &mut r).is_ok()
+                && r.right > r.left
+                && r.left < tray_left
+            {
+                return r.left;
+            }
+        }
+    }
+    tray_left
+}
+
 /// x ranges (client coordinates of `bar`) of other programs' windows embedded in the taskbar,
 /// such as network or CPU meters: direct child windows that are not part of the taskbar.
 /// Spans in `bar`'s client x as screen x.
@@ -9099,9 +9492,31 @@ fn squeeze_step(can_squeeze: bool, squeezed: bool, fits: bool, full: impl FnOnce
     }
 }
 
+/// Joins the visible readings for one processor. Each source keeps its own key and history. In ring
+/// style they stay apart: the load has its ring, the temperature a ring of its own.
+fn sensor_rows(mut readings: Vec<DeviceStatus>, order: &[String], ring: bool) -> Vec<DeviceStatus> {
+    for kind in [DeviceKind::Cpu, DeviceKind::Gpu].into_iter().filter(|_| !ring) {
+        if let Some(load) = readings.iter().position(|s| s.kind == kind && s.percent >= 0)
+            && let Some(temp) = readings.iter().position(|s| s.kind == kind && s.percent < 0 && s.temp.is_some())
+        {
+            readings[load].temp = readings[temp].temp;
+            readings.remove(temp);
+        }
+    }
+    readings.sort_by_key(|s| {
+        let default = match s.kind {
+            DeviceKind::Cpu => 0,
+            DeviceKind::Memory => 1,
+            _ => 2,
+        };
+        order.iter().position(|key| *key == s.key).unwrap_or(order.len() + default)
+    });
+    readings
+}
+
 /// Text shown when hovering a device, short: "PRO 2 LIGHTSPEED: 96%" (+ charging / asleep).
-fn tip_of(d: &DeviceStatus) -> String {
-    let level = d.level();
+fn tip_of(d: &DeviceStatus, units: TemperatureUnit) -> String {
+    let level = d.level_in(units);
     let numeric = level.ends_with('%');
     let state = if d.asleep {
         format!(" ({})", tr("asleep"))
@@ -9112,9 +9527,7 @@ fn tip_of(d: &DeviceStatus) -> String {
     } else {
         String::new()
     };
-    // The CPU also says its temperature: "CPU: 87% · 65 °C".
-    let temp = if d.is_system() && d.temp >= 0 { format!(" · {} °C", d.temp) } else { String::new() };
-    format!("{}: {level}{state}{temp}", d.name)
+    format!("{}: {level}{state}", d.name)
 }
 
 /// `left` of a widget `w` wide moved clear of the span `other`: before it when widgets are placed
@@ -9383,9 +9796,26 @@ extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 with_app(|a| a.card_mouse());
                 LRESULT(0)
             }
-            WM_RBUTTONUP => {
-                show_menu(None);
+            WM_LBUTTONUP => {
+                // A click on the card ends an open in-place editor first (cancel), then a chip
+                // switches the mouse to its stage.
+                batteryhub::dpi_inline::close();
+                with_app(|a| a.card_click());
                 LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                // On a DPI chip: its "Modify DPI" menu; anywhere else the window's menu.
+                batteryhub::dpi_inline::close();
+                let chip = with_app(|a| a.card_right_click());
+                if !chip.unwrap_or(false) {
+                    show_menu(None);
+                }
+                LRESULT(0)
+            }
+            WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+                let hand = with_app(|a| a.card_dpi_cursor()).unwrap_or(false);
+                SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok());
+                LRESULT(1)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -9645,6 +10075,12 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 with_app(|a| a.on_quick_result(devices, &ids));
                 LRESULT(0)
             }
+            WM_DPI_DONE => {
+                if let Some((key, dpi)) = batteryhub::window_results::take::<(String, Option<DpiState>)>(hwnd, msg, wp) {
+                    with_app(|a| a.on_dpi_done(key, dpi));
+                }
+                LRESULT(0)
+            }
             WM_FOREGROUND => {
                 with_app(|a| {
                     if a.strip_popup {
@@ -9730,7 +10166,8 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     with_app(|a| a.reset_history(&key));
                 } else if cds.dwData == batteryhub::dashboard::COPY_DELETE && !cds.lpData.is_null() {
                     let key = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
-                    with_app(|a| a.delete_device(&key));
+                    let deleted = with_app(|a| a.delete_device(&key)).unwrap_or(false);
+                    return LRESULT(if deleted { batteryhub::dashboard::COPY_DELETED as isize } else { 0 });
                 } else if cds.dwData == batteryhub::dashboard::COPY_RESET_ICON && !cds.lpData.is_null() {
                     let key = String::from_utf8_lossy(std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)).to_string();
                     reset_icon(&key);
@@ -9783,7 +10220,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_DESTROY => {
                 batteryhub::window_results::close(hwnd);
-                batteryhub::sysmon::set_enabled(false);
+                batteryhub::sysmon::set_enabled(Sources::default());
                 with_app(|a| {
                     a.stop_alerts();
                     a.save_history_now();
@@ -10002,6 +10439,10 @@ fn main() {
             if batteryhub::report_window::pre_translate(&msg) {
                 continue;
             }
+            // Enter saves / Esc closes the in-place DPI editor.
+            if batteryhub::dpi_inline::pre_translate(&msg) {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -10114,12 +10555,113 @@ mod tests {
 
     #[test]
     fn a_look_keeps_its_switches_in_order() {
-        let look = Look { compact: true, sensors: true, ..Default::default() };
-        assert_eq!(look.switches(), [false, true, false, false, false, true, false]);
+        let look = Look { compact: true, sources: Sources { loads: true, ..Default::default() }, ..Default::default() };
+        assert_eq!(look.switches(), [false, true, false, false, false, true, false, false, false]);
         assert_eq!(Look::from_switches(look.switches(), HashSet::new()), look);
-        let look = Look { level_colors: true, ..Default::default() };
-        assert_eq!(look.switches(), [false, false, false, false, false, false, true]);
+        let look = Look { level_colors: true, sources: Sources { cpu_temp: true, ..Default::default() }, ..Default::default() };
+        assert_eq!(look.switches(), [false, false, false, false, false, false, true, true, false]);
         assert_eq!(Look::from_switches(look.switches(), HashSet::new()), look);
+    }
+
+    #[test]
+    fn temperature_switches_are_independent_of_loads_and_each_other() {
+        let cpu = DeviceStatus { kind: DeviceKind::Cpu, temp: Some(80), ..Default::default() };
+        let gpu = DeviceStatus { kind: DeviceKind::Gpu, temp: Some(50), ..Default::default() };
+        let load = DeviceStatus { kind: DeviceKind::Cpu, percent: 20, ..Default::default() };
+        let mut look = Look::default();
+        assert!(!look.sensor_enabled(&cpu) && !look.sensor_enabled(&gpu) && !look.sensor_enabled(&load));
+        look.sources.cpu_temp = true;
+        assert!(look.sensor_enabled(&cpu) && !look.sensor_enabled(&gpu) && !look.sensor_enabled(&load));
+        look.sources.cpu_temp = false;
+        look.sources.gpu_temp = true;
+        assert!(!look.sensor_enabled(&cpu) && look.sensor_enabled(&gpu) && !look.sensor_enabled(&load));
+        look.sources.loads = true;
+        assert!(!look.sensor_enabled(&cpu) && look.sensor_enabled(&gpu) && look.sensor_enabled(&load));
+    }
+
+    #[test]
+    fn processor_readings_share_a_taskbar_row_when_both_are_visible() {
+        let cpu_load_again = || DeviceStatus { key: "sys:cpu".into(), kind: DeviceKind::Cpu, percent: 5, ..Default::default() };
+        let cpu_load = DeviceStatus { key: "sys:cpu".into(), kind: DeviceKind::Cpu, percent: 5, ..Default::default() };
+        let gpu_load = DeviceStatus { key: "sys:gpu".into(), kind: DeviceKind::Gpu, percent: 8, ..Default::default() };
+        let ram = DeviceStatus { key: "sys:ram".into(), kind: DeviceKind::Memory, percent: 60, ..Default::default() };
+        let cpu_temp = DeviceStatus { key: "sys:cpu-temp".into(), kind: DeviceKind::Cpu, temp: Some(88), ..Default::default() };
+        let gpu_temp = DeviceStatus { key: "sys:gpu-temp".into(), kind: DeviceKind::Gpu, temp: Some(55), ..Default::default() };
+        let rows = sensor_rows(vec![gpu_load, ram.clone(), cpu_load, gpu_temp.clone(), cpu_temp.clone()], &[], false);
+        assert_eq!(rows.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["sys:cpu", "sys:ram", "sys:gpu"]);
+        assert_eq!(rows.iter().map(DeviceStatus::level).collect::<Vec<_>>(), ["5% 88 °C", "60%", "8% 55 °C"]);
+
+        // Ring style keeps the temperature apart: a ring of its own beside the load's.
+        let rows = sensor_rows(vec![cpu_load_again(), cpu_temp.clone()], &[], true);
+        assert_eq!(rows.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["sys:cpu", "sys:cpu-temp"]);
+
+        let rows = sensor_rows(vec![ram, gpu_temp, cpu_temp], &[], false);
+        assert_eq!(rows.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["sys:cpu-temp", "sys:ram", "sys:gpu-temp"]);
+        assert_eq!(rows[2].level_in(TemperatureUnit::Fahrenheit), "131 °F");
+    }
+
+    #[test]
+    fn temperature_converts_to_fahrenheit_for_display() {
+        let f = TemperatureUnit::Fahrenheit;
+        for (celsius, label) in [(-40.0, "-40 °F"), (0.0, "32 °F"), (36.5, "98 °F"), (55.0, "131 °F"), (100.0, "212 °F")] {
+            assert_eq!(f.display(celsius), label);
+        }
+        assert_eq!(TemperatureUnit::Celsius.display(55.0), "55 °C");
+    }
+
+    #[test]
+    fn combined_readings_keep_their_size_as_the_digits_change() {
+        for scale in [1.0, 1.5, 2.0] {
+            for vertical in [false, true] {
+                let mut app = App { ring: true, light: true, ..Default::default() };
+                let mut reading = |percent, celsius, units| {
+                    app.temperature_unit = units;
+                    let d = DeviceStatus { key: "sys:cpu".into(), kind: DeviceKind::Cpu, percent, temp: Some(celsius), ..Default::default() };
+                    let item = Item { key: d.key.clone(), dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 };
+                    let items = [item];
+                    let pieces = app.pieces(&items, scale, vertical);
+                    let mut view = View::default();
+                    let extent = (48.0 * scale).round() as i32;
+                    if vertical {
+                        app.render_column(&mut view, &pieces, &items, extent, scale, false);
+                    } else {
+                        app.render_row(&mut view, &pieces, &items, extent, scale, 0.0, false, 8.0);
+                    }
+                    (pieces.len(), view.size, view.hits)
+                };
+                let c = TemperatureUnit::Celsius;
+                let before = reading(4, 81, c);
+                assert_eq!(before.0, if vertical { 2 } else { 3 });
+                assert_eq!(before, reading(9, 99, c));
+                let hundreds = reading(4, 100, c);
+                assert_eq!(hundreds, reading(9, 101, c));
+                if !vertical {
+                    assert!(hundreds.1.cx > before.1.cx);
+                }
+                let f = TemperatureUnit::Fahrenheit;
+                assert_eq!(reading(10, 82, f), reading(99, 100, f));
+            }
+        }
+    }
+
+    #[test]
+    fn combined_card_keeps_both_plots_when_temperature_units_change() {
+        let mut app = App::default();
+        app.sensor_log.insert("sys:cpu".into(), VecDeque::from([5, 12, 8]));
+        app.sensor_log.insert("sys:cpu-temp".into(), VecDeque::from([88, 95, 91]));
+        let cpu = DeviceStatus { key: "sys:cpu".into(), name: "CPU".into(), kind: DeviceKind::Cpu, percent: 8, temp: Some(91), ..Default::default() };
+        app.ensure_fonts();
+        let (width, height, celsius) = app.render_sensor_card(&cpu);
+        app.temperature_unit = TemperatureUnit::Fahrenheit;
+        let (w, h, fahrenheit) = app.render_sensor_card(&cpu);
+        assert_eq!((width, height), (w, h));
+        assert!(celsius != fahrenheit);
+        let curve = |pixels: &[u32]| pixels.iter().enumerate().filter_map(|(i, &p)| (p == 0xff60cdff).then_some(i)).collect::<Vec<_>>();
+        let celsius_curve = curve(&celsius);
+        assert!(!celsius_curve.is_empty());
+        assert!(celsius_curve.last().unwrap() - celsius_curve[0] > (width * 60) as usize);
+        assert_eq!(celsius_curve, curve(&fahrenheit));
+        assert_eq!(app.sensor_log["sys:cpu-temp"], VecDeque::from([88, 95, 91]));
     }
 
     #[test]
@@ -10629,10 +11171,11 @@ mod tests {
         let p = rgba_piece(None, sprite.clone(), rgb(255, 255, 255), 120, 0);
         assert_eq!(p.m.a, [255, 0]); // the glow follows the image, not its square
         assert_eq!((p.color, p.alpha), (rgb(255, 255, 255), 120));
-        let icon = Mask { w: 2, h: 1, a: vec![255; 2] };
-        let (base, arc) = ring_masks_with(&icon, 28, 2.5, 1.0, 0.0, 1.0);
+        let (base, arc) = ring_masks_with(&ring_centre(2, 1), 28, 2.5, 1.0, 0.0, 1.0);
         let px = compose_ring(&base, &arc, &sprite, rgb(255, 255, 255), rgb(0, 255, 0));
         assert_eq!(px[14 * 28 + 25], 0xFF00_FF00); // the filled ring, fully opaque
+        // The 2 x 1 image sits at (13, 13): its clear pixel shows nothing behind it (#967).
+        assert_eq!((px[13 * 28 + 13], px[13 * 28 + 14]), (0xFFFF_0000, 0));
     }
 
     #[test]

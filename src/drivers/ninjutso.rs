@@ -160,7 +160,36 @@ fn poll_feature06(ctx: &mut PollContext, m: &Feature06) {
     }
 }
 
+/// The Sprime PM1 takes the same status query on Nordic's vendor id (the original C++ BatteryHub,
+/// src/drivers/sprime.cpp, from Sprime's web driver): receivers AC1C / AD8C, cables AC11..AC13.
+const SPRIME: [(u16, bool); 5] = [(0xAC11, true), (0xAC12, true), (0xAC13, true), (0xAC1C, false), (0xAD8C, false)];
+
+fn poll_sprime(ctx: &mut PollContext) {
+    for (pid, cable) in SPRIME {
+        if ctx.is_claimed(VID, pid) || ctx.out.iter().any(|o| o.key == "sprime:pm1") {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.page() == 0xFFA0 && c.usage() == 0x0001 && c.feat_len() as usize >= LEN);
+        let base = DeviceStatus {
+            key: "sprime:pm1".into(),
+            name: "Sprime PM1".into(),
+            kind: DeviceKind::Mouse,
+            via: if cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
+            hw: Some((VID, pid)),
+            grace_sec: 1800,
+            ..Default::default()
+        };
+        let s = match colls.iter().find_map(|c| query(c, cable)) {
+            Some(Reading::Level(percent, charging, full)) => DeviceStatus { percent, charging: charging || (cable && !full), full, ..base },
+            Some(Reading::Asleep) => DeviceStatus { connected: false, ..base },
+            None => continue,
+        };
+        ctx.add(s, VID, pid);
+    }
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_sprime(ctx);
     for m in &FEATURE06 {
         poll_feature06(ctx, m);
     }

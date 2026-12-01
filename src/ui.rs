@@ -557,6 +557,7 @@ struct MenuItemData {
     glyph: Option<char>,
     popup: bool,
     separator: bool,
+    radio: bool,
 }
 
 /// Colours, sizes and fonts of the open menu (one menu is open at a time).
@@ -665,7 +666,8 @@ impl ModernMenu {
                 next.set(id);
                 id
             });
-            let data = MenuItemData { menu: menu.0 as usize, text, glyph, popup, separator };
+            let radio = mii.fType.0 & MFT_RADIOCHECK.0 != 0;
+            let data = MenuItemData { menu: menu.0 as usize, text, glyph, popup, separator, radio };
             MENU_STYLE.with(|m| {
                 if let Some(style) = m.borrow_mut().as_mut() {
                     style.items.insert(id, data);
@@ -763,8 +765,8 @@ fn menu_item_size(
 #[cfg(test)]
 #[test]
 fn menu_measurement_requires_a_registered_item() {
-    let item = MenuItemData { menu: 1, text: "Settings".into(), glyph: None, popup: false, separator: false };
-    let separator = MenuItemData { menu: 1, text: String::new(), glyph: None, popup: false, separator: true };
+    let item = MenuItemData { menu: 1, text: "Settings".into(), glyph: None, popup: false, separator: false, radio: false };
+    let separator = MenuItemData { menu: 1, text: String::new(), glyph: None, popup: false, separator: true, radio: false };
     let items = std::collections::BTreeMap::from([(10, item), (20, separator)]);
     assert_eq!(menu_item_size(&items, 30, 1.0, |_| panic!("unknown item")), None);
     assert_eq!(menu_item_size(&items, 20, 1.5, |_| panic!("separator has no text")), Some((24, 11)));
@@ -861,8 +863,8 @@ pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMS
                 SetBkMode(dc, TRANSPARENT);
                 let fg = if disabled { st.disabled } else { st.text };
                 SetTextColor(dc, fg);
-                // Icon column: the check mark when checked, else the item's icon.
-                let mark = if checked { Some(glyph::CHECK) } else { item.glyph };
+                // Icon column: a radio dot or check mark for selected settings.
+                let mark = if checked { Some(if item.radio { '•' } else { glyph::CHECK }) } else { item.glyph };
                 if mark == Some(glyph::EARBUDS) {
                     // Drawn, not a font glyph: blended in the text colour.
                     let n = px(16.0);
@@ -882,7 +884,8 @@ pub fn draw_menu_item(owner: HWND, dis: &windows::Win32::UI::Controls::DRAWITEMS
                     }
                 } else if let Some(g) = mark {
                     let g = if g == glyph::DASHBOARD && !has_fluent_icons() { glyph::DASHBOARD_MDL2 } else { g };
-                    let old = SelectObject(dc, HGDIOBJ(st.icons.0));
+                    let font = if checked && item.radio { st.font } else { st.icons };
+                    let old = SelectObject(dc, HGDIOBJ(font.0));
                     let mut r = RECT { left: px(9.0), top: 0, right: px(9.0) + px(16.0), bottom: h };
                     draw_text(dc, &g.to_string(), &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                     SelectObject(dc, old);

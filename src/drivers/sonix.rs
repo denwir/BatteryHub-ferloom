@@ -26,6 +26,11 @@
 //! `AA 10 18 18`, then `AA 10 08 30 00 00 01` (the last one flagged). It is also asked when 20 01
 //! says 0, and once it has answered it is asked first. Both are for an F87 Pro V2 that BatteryHub
 //! saw only now and then (Discord, 2026-11-29); not yet confirmed on that keyboard.
+//!
+//! Receivers that only know the device-info read (AJAZZ / EWEADN / Vega 108 receivers, the Epomaker
+//! TH65's): 0C45:FEF9 / FEFA / FEFD / 8012, from BrimDeck's table (SonixQuery.cs, from the vendors'
+//! web drivers). With 65-byte reports one request asks for all of it: `AA 10 38 00 00 00 01`. Not
+//! tried on hardware here: listed only once they answer.
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
@@ -167,7 +172,51 @@ fn name(c: &HidColl) -> String {
     if n.is_empty() || n.eq_ignore_ascii_case("usb dongle") || n.to_ascii_lowercase().ends_with("dongle") { "Wireless keyboard".into() } else { n.to_string() }
 }
 
+const INFO_ONLY: [u16; 4] = [0xFEF9, 0xFEFA, 0xFEFD, 0x8012];
+
+/// The whole device info in one 65-byte report (report id 0 first).
+fn info_request_long() -> [u8; 65] {
+    let mut r = [0u8; 65];
+    r[1..4].copy_from_slice(&[0xAA, 0x10, 0x38]);
+    r[7] = 0x01;
+    r
+}
+
+fn poll_info_only(ctx: &mut PollContext) {
+    for pid in INFO_ONLY {
+        if ctx.is_claimed(0x0C45, pid) {
+            continue;
+        }
+        let colls = ctx.find(0x0C45, pid, |c| {
+            c.iface == 3 && c.page() == 0xFF60 && c.usage() == 0x0061 && matches!(c.out_len(), 33 | 65) && c.in_len() == c.out_len()
+        });
+        let found = colls.iter().find_map(|c| {
+            let d = HidDev::open(c)?;
+            let reading = if c.out_len() == 33 {
+                read_info(&d)
+            } else {
+                d.ask(&info_request_long(), REPLY_MS, parse_info).map(|(level, power)| (level as u8, power))
+            };
+            reading.map(|r| (c, r))
+        });
+        let Some((c, (level, charging))) = found else { continue };
+        let s = DeviceStatus {
+            key: format!("sonix:0c45:{}", hex4(pid)),
+            name: name(c),
+            kind: DeviceKind::Keyboard,
+            via: "2.4 GHz receiver".into(),
+            hw: Some((0x0C45, pid)),
+            grace_sec: 1800,
+            percent: i32::from(level),
+            charging,
+            ..Default::default()
+        };
+        ctx.add(s, 0x0C45, pid);
+    }
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_info_only(ctx);
     for (vid, pid, iface) in DONGLES {
         if ctx.is_claimed(vid, pid) {
             continue;

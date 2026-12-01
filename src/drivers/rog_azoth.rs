@@ -9,6 +9,9 @@
 //!   reply    RR 12 01 .. .. .. [6] battery % .. .. [9] 1 = charging      (offsets with the report id)
 //!            FF AA in bytes 1..2 = keyboard asleep or off
 //!
+//! The ROG Falchion (193C / 193E) and Falchion RX (1B04) take the same query and give the level in
+//! byte 11.
+//!
 //! Only this read is sent. Not confirmed on hardware here.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
@@ -16,51 +19,55 @@ use crate::hid::{HidColl, HidDev};
 const VID: u16 = 0x0B05;
 const REPLY_MS: u64 = 500;
 
-/// (pid, report id, interface, name, cable). A numbered report needs the col02 collection.
-const MODELS: [(u16, u8, i32, &str, bool); 4] = [
-    (0x1A83, 0, 1, "ROG Azoth", true),
-    (0x1A85, 2, 2, "ROG Azoth", false),
-    (0x1A85, 0, 1, "ROG Azoth", false),
+/// (pid, report id, interface (-1 = any), name, key, cable, byte of the level). A numbered report
+/// needs the col02 collection.
+const MODELS: [(u16, u8, i32, &str, &str, bool, usize); 7] = [
+    (0x1A83, 0, 1, "ROG Azoth", "azoth", true, 6),
+    (0x1A85, 2, 2, "ROG Azoth", "azoth", false, 6),
+    (0x1A85, 0, 1, "ROG Azoth", "azoth", false, 6),
     // 1AD0 is also a mouse's receiver id, so it is only listed once a keyboard has answered.
-    (0x1AD0, 2, 2, "ROG Azoth 96 HE", false),
+    (0x1AD0, 2, 2, "ROG Azoth 96 HE", "96he", false, 6),
+    (0x193C, 0, 1, "ROG Falchion", "falchion", false, 11),
+    (0x193E, 0, 1, "ROG Falchion", "falchion", false, 11),
+    (0x1B04, 0, -1, "ROG Falchion RX", "falchion-rx", false, 11),
 ];
 
 /// A reply with the report id at index 0: Some(Some((level, charging))), Some(None) = asleep.
-pub fn decode(r: &[u8]) -> Option<Option<(i32, bool)>> {
-    if r.len() < 10 {
+pub fn decode(r: &[u8], at: usize) -> Option<Option<(i32, bool)>> {
+    if r.len() < 10.max(at + 1) {
         return None;
     }
     if r[1] == 0xFF && r[2] == 0xAA {
         return Some(None);
     }
-    if r[1] != 0x12 || r[2] != 0x01 || r[6] > 100 {
+    if r[1] != 0x12 || r[2] != 0x01 || r[at] > 100 {
         return None;
     }
-    Some(Some((i32::from(r[6]), r[9] == 1)))
+    Some(Some((i32::from(r[at]), r[9] == 1)))
 }
 
-fn read(c: &HidColl, report: u8) -> Option<Option<(i32, bool)>> {
+fn read(c: &HidColl, report: u8, at: usize) -> Option<Option<(i32, bool)>> {
     HidDev::open(c)?.ask(&[report, 0x12, 0x01], REPLY_MS, |r| {
         if report != 0 {
-            return decode(r);
+            return decode(r, at);
         }
         // The reader strips report id 0: put its slot back so the offsets match.
         let mut full = vec![0u8];
         full.extend_from_slice(r);
-        decode(&full)
+        decode(&full, at)
     })
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    for (pid, report, iface, name, cable) in MODELS {
+    for (pid, report, iface, name, short, cable, at) in MODELS {
         if ctx.is_claimed(VID, pid) {
             continue;
         }
-        let colls = ctx.find(VID, pid, |c| c.iface == iface && c.page() >= 0xFF00 && c.out_len() >= 12 && (report == 0 || c.path.to_lowercase().contains("col02")));
+        let colls = ctx.find(VID, pid, |c| (iface < 0 || c.iface == iface) && c.page() >= 0xFF00 && c.out_len() >= 12 && (report == 0 || c.path.to_lowercase().contains("col02")));
         // A real level wins over another collection's "asleep".
         let mut found = None;
         for c in &colls {
-            match read(c, report) {
+            match read(c, report, at) {
                 Some(Some(v)) => {
                     found = Some(Some(v));
                     break;
@@ -74,7 +81,7 @@ pub fn poll(ctx: &mut PollContext) {
         if reading.is_none() && pid == 0x1AD0 {
             continue;
         }
-        let key = format!("rog:azoth:{}", if pid == 0x1AD0 { "96he" } else { "azoth" });
+        let key = format!("rog:azoth:{short}");
         if ctx.out.iter().any(|o| o.key == key) {
             ctx.claim(VID, pid);
             continue;
@@ -110,10 +117,13 @@ mod tests {
 
     #[test]
     fn replies() {
-        assert_eq!(decode(&[0x02, 0x12, 0x01, 0, 0, 0, 82, 0, 0, 1]), Some(Some((82, true))));
-        assert_eq!(decode(&[0x00, 0xFF, 0xAA, 0, 0, 0, 0, 0, 0, 0]), Some(None));
-        assert_eq!(decode(&[0x02, 0x12, 0x07, 0, 0, 0, 82, 0, 0, 0]), None);
-        assert_eq!(decode(&[0x02, 0x12, 0x01, 0, 0, 0, 101, 0, 0, 0]), None);
-        assert_eq!(decode(&[0x02, 0x12, 0x01]), None);
+        assert_eq!(decode(&[0x02, 0x12, 0x01, 0, 0, 0, 82, 0, 0, 1], 6), Some(Some((82, true))));
+        assert_eq!(decode(&[0x00, 0xFF, 0xAA, 0, 0, 0, 0, 0, 0, 0], 6), Some(None));
+        assert_eq!(decode(&[0x02, 0x12, 0x07, 0, 0, 0, 82, 0, 0, 0], 6), None);
+        assert_eq!(decode(&[0x02, 0x12, 0x01, 0, 0, 0, 101, 0, 0, 0], 6), None);
+        assert_eq!(decode(&[0x02, 0x12, 0x01], 6), None);
+        // The Falchion's level is in byte 11; a shorter reply has none.
+        assert_eq!(decode(&[0x00, 0x12, 0x01, 0, 0, 0, 5, 0, 0, 0, 0, 64], 11), Some(Some((64, false))));
+        assert_eq!(decode(&[0x00, 0x12, 0x01, 0, 0, 0, 5, 0, 0, 0], 11), None);
     }
 }

@@ -185,8 +185,9 @@ impl History {
             let Some(other) = self.devices.remove(&src) else { continue };
             moved = true;
             let keep = self.devices.entry(dst).or_default();
-            let mut pts: Vec<Point> = keep.pts.drain(..).chain(other.pts).collect();
+            let mut pts: Vec<Point> = keep.pts.drain(..).rev().chain(other.pts.into_iter().rev()).collect();
             pts.sort_by_key(|p| p.t);
+            pts.dedup_by_key(|p| p.t);
             let mut prev: Option<u64> = None;
             for p in &mut pts {
                 p.flags &= !START;
@@ -569,6 +570,17 @@ mod tests {
         assert!(p[3].charging());
         let l = h.points("2g#L");
         assert_eq!(l.iter().map(|p| (p.t, p.starts())).collect::<Vec<_>>(), vec![(0, true), (100, false)]);
+    }
+
+    #[test]
+    fn simultaneous_readings_keep_the_latest_reading_of_the_kept_connection() {
+        let mut h = History::default();
+        h.record("from", 100, 10, false, false, GAP);
+        h.record("kept", 100, 70, false, false, GAP);
+        h.record("kept", 100, 75, false, false, GAP);
+        assert!(h.merge_series("from", "kept", GAP));
+        assert_eq!(h.points("kept"), &[Point { t: 100, level: 75, flags: START }]);
+        assert_eq!(h.latest("kept").unwrap().level, 75);
     }
 
     #[test]

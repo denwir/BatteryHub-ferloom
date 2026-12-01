@@ -20,6 +20,10 @@
 //!   A receiver that does not speak the protocol gives no checksummed reply and is
 //!   asked again only once a minute.
 //!
+//! * Other ATK / VXE mice and receivers: the ids ATK HUB (ATK's web driver) reads with this frame
+//!   and the ones measured with it, as collected in BrimDeck (DeviceProtocols.cs, CompxOfficial and
+//!   CompxFramed). None tried here: one is listed only once it gives a level.
+//!
 //! Implemented here from those facts. On interface 1, vendor collection FF02:0002 (17-byte input and
 //! output report 08):
 //!
@@ -78,6 +82,24 @@ const PRODUCTS: [Product; 16] = [
     // Force One Phantom PRO: the 2.4 GHz receiver and wired identity share the same FF02:0002 battery protocol.
     Product { vid: 0x3554, pid: 0xF5CC, name: "Force One Phantom PRO", key: "compx:3554:f5cc", cable: false },
     Product { vid: 0x3554, pid: 0xF5CA, name: "Force One Phantom PRO", key: "compx:3554:f5cc", cable: true },
+];
+
+/// ATK ids (373B) listed only once they answer.
+const ATK_HUB: [u16; 163] = [
+    0x1014, 0x1015, 0x1016, 0x1017, 0x1018, 0x1019, 0x102E, 0x102F, 0x1030, 0x1031, 0x103C, 0x103D,
+    0x103E, 0x1045, 0x104A, 0x104B, 0x104C, 0x105B, 0x1065, 0x1066, 0x1067, 0x1068, 0x1069, 0x106A,
+    0x1084, 0x1086, 0x1087, 0x10AC, 0x10C7, 0x10C8, 0x10CA, 0x10CB, 0x10CC, 0x10E7, 0x10E8, 0x10E9,
+    0x10FD, 0x1106, 0x1107, 0x110D, 0x110E, 0x1115, 0x1116, 0x1117, 0x111B, 0x1135, 0x113E, 0x113F,
+    0x1149, 0x114A, 0x114B, 0x114C, 0x1157, 0x1158, 0x1159, 0x115B, 0x115C, 0x115D, 0x115E, 0x11A0,
+    0x11A6, 0x11A7, 0x11A9, 0x11AA, 0x11AB, 0x11B3, 0x11B6, 0x11C8, 0x11CC, 0x11CD, 0x11CE, 0x11CF,
+    0x11D2, 0x11D8, 0x11DD, 0x11E3, 0x11E4, 0x11E5, 0x11E7, 0x11EC, 0x11ED, 0x11F0, 0x11F2, 0x11F3,
+    0x11F5, 0x11F6, 0x11F7, 0x11F9, 0x11FD, 0x1201, 0x120A, 0x120B, 0x120D, 0x120E, 0x121F, 0x1230,
+    0x1245, 0x1246, 0x1248, 0x1249, 0x124A, 0x124E, 0x1256, 0x125A, 0x1266, 0x1269, 0x126C, 0x126D,
+    0x126E, 0x126F, 0x1270, 0x1271, 0x1273, 0x1274, 0x127A, 0x127C, 0x127E, 0x127F, 0x1285, 0x1289,
+    0x128A, 0x128B, 0x128C, 0x128D, 0x128E, 0x1292, 0x1293, 0x1296, 0x129B, 0x129C, 0x129D, 0x12A2,
+    0x12A7, 0x12A8, 0x12A9, 0x12AB, 0x12AF, 0x12B0, 0x12B3, 0x12B4, 0x12BF, 0x12C6, 0x12CC, 0x12D7,
+    0x12DA, 0x12E9, 0x12F7, 0x12F9, 0x12FA, 0x12FB, 0x12FF, 0x1303, 0x1316, 0x131A, 0x132A, 0x132B,
+    0x133B, 0x1340, 0x1341, 0x1342, 0x1358, 0x1359, 0x1363,
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -145,8 +167,10 @@ pub fn name_from_product_string(product: &str) -> Option<&'static str> {
 static NEXT_TRY: Mutex<Option<HashMap<(u16, u16), Instant>>> = Mutex::new(None);
 
 pub fn poll(ctx: &mut PollContext) {
-    for p in &PRODUCTS {
+    let hub = ATK_HUB.iter().map(|&pid| (Product { vid: 0x373B, pid, name: "ATK mouse", key: "", cable: false }, true));
+    for (p, only_when_answering) in PRODUCTS.into_iter().map(|p| (p, false)).chain(hub) {
         let (vid, pid) = (p.vid, p.pid);
+        let key = if p.key.is_empty() { format!("compx:373b:{pid:04x}") } else { p.key.to_string() };
         if ctx.is_claimed(vid, pid) {
             continue;
         }
@@ -177,7 +201,7 @@ pub fn poll(ctx: &mut PollContext) {
             }
         }
         let base = DeviceStatus {
-            key: p.key.into(),
+            key: key.clone(),
             name: name.into(),
             kind: DeviceKind::Mouse,
             via: if p.cable { "USB cable" } else { "2.4 GHz receiver" }.into(),
@@ -189,7 +213,7 @@ pub fn poll(ctx: &mut PollContext) {
             Some(Reading::Power(level, on_power, mv)) => {
                 let charging = on_power || p.cable;
                 // Receiver and cable both present (charging): one entry.
-                if let Some(o) = ctx.out.iter_mut().find(|o| o.key == p.key) {
+                if let Some(o) = ctx.out.iter_mut().find(|o| o.key == key) {
                     *o = DeviceStatus { percent: level, charging, millivolts: mv, hw: o.hw, via: o.via.clone(), ..base };
                     o.stamp_measurement();
                     ctx.claim(vid, pid);
@@ -197,9 +221,10 @@ pub fn poll(ctx: &mut PollContext) {
                     ctx.add(DeviceStatus { percent: level, charging, millivolts: mv, ..base }, vid, pid);
                 }
             }
+            _ if only_when_answering => {}
             _ if p.cable => ctx.claim(vid, pid), // the cable alone does not answer: nothing to show
             _ => {
-                if ctx.out.iter().any(|o| o.key == p.key) {
+                if ctx.out.iter().any(|o| o.key == key) {
                     ctx.claim(vid, pid);
                 } else {
                     ctx.add(DeviceStatus { connected: false, ..base }, vid, pid);

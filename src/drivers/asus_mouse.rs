@@ -30,7 +30,14 @@ pub enum Scale {
 
 /// (pid, name, scale, on its cable). G-Helper's wired id of a mouse is two below its receiver's
 /// (one below for the TUF Mini Miku).
-const KNOWN: [(u16, &str, Scale, bool); 30] = [
+const KNOWN: [(u16, &str, Scale, bool); 36] = [
+    // Cables of the newer mice (the original C++ BatteryHub's table, rog.cpp).
+    (0x1C69, "ROG Harpe II Ace", Scale::Percent, true),
+    (0x1B67, "ROG Harpe Ace Extreme", Scale::Percent, true),
+    (0x1B63, "ROG Harpe Ace Mini", Scale::Percent, true),
+    (0x1B16, "ROG Keris II Ace", Scale::Percent, true),
+    (0x1C0C, "ROG Keris II Origin", Scale::Percent, true),
+    (0x1D4C, "ROG Keris II Origin KJP", Scale::Percent, true),
     (0x1A72, "ROG Gladius III Aimpoint", Scale::Percent, false),
     (0x1A70, "ROG Gladius III Aimpoint", Scale::Percent, true),
     (0x1B0C, "ROG Gladius III Eva 2", Scale::Percent, false),
@@ -98,7 +105,34 @@ fn read(c: &HidColl, scale: Scale) -> Option<Option<(i32, bool)>> {
     Some(None)
 }
 
+/// The ROG Harpe II Ace on the SpeedNova 8K receiver (0B05:1AD0, #984): the same query as report
+/// 03 on its col03 collection (rog.cpp). The receiver answers with nothing paired too, so the mouse
+/// is listed only with a level.
+const SPEEDNOVA: u16 = 0x1AD0;
+
+fn poll_speednova(ctx: &mut PollContext) {
+    if ctx.is_claimed(VID, SPEEDNOVA) {
+        return;
+    }
+    let colls = ctx.find(VID, SPEEDNOVA, |c| c.iface == 2 && c.page() >= 0xFF00 && c.out_len() >= 12 && c.path.to_lowercase().contains("col03"));
+    let found = colls.iter().find_map(|c| HidDev::open(c)?.ask(&[0x03, 0x12, 0x07], REPLY_MS, |r| decode(r.get(1..)?, Scale::Percent)));
+    let Some(Some((percent, charging))) = found else { return };
+    let s = DeviceStatus {
+        key: "asus:1ad0".into(),
+        name: "ROG Harpe II Ace".into(),
+        kind: DeviceKind::Mouse,
+        via: "2.4 GHz receiver".into(),
+        percent,
+        charging,
+        hw: Some((VID, SPEEDNOVA)),
+        grace_sec: 300,
+        ..Default::default()
+    };
+    ctx.add(s, VID, SPEEDNOVA);
+}
+
 pub fn poll(ctx: &mut PollContext) {
+    poll_speednova(ctx);
     for (pid, name, scale, cable) in KNOWN {
         if ctx.is_claimed(VID, pid) {
             continue;
@@ -106,7 +140,8 @@ pub fn poll(ctx: &mut PollContext) {
         let colls = ctx.find(VID, pid, |c| c.iface == 0 && c.page() >= 0xFF00 && c.in_len() == 65 && c.out_len() == 65);
         let Some(found) = colls.iter().find_map(|c| read(c, scale)) else { continue };
         // The receiver's id names the mouse, so a mouse on its cable and on its receiver is one entry.
-        let key_pid = KNOWN.iter().find(|k| k.1 == name && !k.3).map_or(pid, |k| k.0);
+        // The Harpe II Ace's receiver is the SpeedNova one, read by poll_speednova.
+        let key_pid = if pid == 0x1C69 { SPEEDNOVA } else { KNOWN.iter().find(|k| k.1 == name && !k.3).map_or(pid, |k| k.0) };
         let base = DeviceStatus {
             key: format!("asus:{}", crate::util::hex4(key_pid).to_lowercase()),
             name: name.into(),
@@ -149,8 +184,9 @@ mod tests {
         let mut e = reply(3, 0);
         e[0] = 0xFF; // error reply
         assert_eq!(decode(&e, Scale::Steps), None);
-        // Every wired id has its receiver's id two above it (one for the TUF Mini Miku).
-        for (pid, name, _, cable) in KNOWN {
+        // Every older wired id has its receiver's id two above it (one for the TUF Mini Miku). The
+        // newer cables at the head of the table have their receivers on other collections.
+        for (pid, name, _, cable) in KNOWN.into_iter().skip(6) {
             if cable {
                 let receiver = pid + if pid == 0x1C56 { 1 } else { 2 };
                 assert!(KNOWN.iter().any(|k| k.0 == receiver && k.1 == name && !k.3), "{pid:04X}");

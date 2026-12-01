@@ -51,6 +51,24 @@ fn kind_from_category(c: &str) -> DeviceKind {
     }
 }
 
+// Some NuPhy keyboards and the VXE X87 (#980) advertise a mouse interface over Bluetooth.
+fn correct_known_kind(name: &str, detected: DeviceKind) -> DeviceKind {
+    let name = name.trim().to_ascii_lowercase();
+    let branded = name.strip_prefix("nuphy ");
+    let matches_model = |name: &str, model: &str| {
+        name == model || name.strip_prefix(model).is_some_and(|suffix| suffix.starts_with(' ') || suffix.starts_with('-'))
+    };
+    if matches_model(branded.unwrap_or(&name), "node 75")
+        || matches_model(&name, "x87")
+        || branded.is_some_and(|n| ["air60", "air75", "air96", "halo65", "halo75", "halo96", "field75", "gem80", "kick75"]
+            .iter().any(|model| matches_model(n, model)))
+    {
+        DeviceKind::Keyboard
+    } else {
+        detected
+    }
+}
+
 fn strip_service_suffix(n: String) -> String {
     for suf in [" Hands-Free AG", " Hands-Free", " Avrcp Transport", " Stereo", " Audio Gateway"] {
         if n.len() > suf.len() && n.ends_with(suf) {
@@ -73,6 +91,10 @@ fn is_portable_speaker(name: &str) -> bool {
 /// Bluetooth reports itself off under the same name (#818).
 fn is_duplicate(candidate: &DeviceStatus, existing: &[DeviceStatus]) -> bool {
     existing.iter().any(|o| o.key == candidate.key || (o.connected && !o.key.starts_with("bt:") && o.name == candidate.name))
+}
+
+fn unique_phone_card<T>(names: &BTreeMap<&str, usize>, name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    (names.get(name) == Some(&1)).then(|| read(name)).flatten()
 }
 
 fn apply_fast_pair(s: &mut DeviceStatus, b: &ble::FastPairBattery) {
@@ -258,8 +280,10 @@ pub fn poll(ctx: &mut PollContext) {
     // it sends another, which can stay old for a long time (e.g. at 15 % while it charges at 30 %).
     // Windows' level stays the fallback. Connected phones only, read once per poll.
     let mut phones = Vec::new();
+    let mut jobs = Vec::new();
+    let mut names = BTreeMap::new();
     for (cid, name) in &container_name {
-        if reported.contains(cid) || !container_conn.get(cid).copied().unwrap_or(false) {
+        if !container_conn.get(cid).copied().unwrap_or(false) {
             continue;
         }
         let phone = container_cod.get(cid).is_some_and(|&c| kind_from_class_of_device(c) == DeviceKind::Phone)
@@ -267,15 +291,20 @@ pub fn poll(ctx: &mut PollContext) {
         if !phone {
             continue;
         }
+        phones.push(cid);
+        *names.entry(name.as_str()).or_insert(0usize) += 1;
+        if reported.contains(cid) {
+            continue;
+        }
         let Some(&addr) = container_le.get(cid).or_else(|| container_addr.get(cid)) else { continue };
-        phones.push((addr, cid, name));
+        jobs.push((addr, cid, name));
     }
-    let addresses: BTreeSet<_> = phones.iter().map(|(addr, _, _)| *addr).collect();
+    let addresses: BTreeSet<_> = jobs.iter().map(|(addr, _, _)| *addr).collect();
     let levels: BTreeMap<_, _> = crate::device::bluetooth_reads(addresses.into_iter().collect(), |addr| {
         (addr, ble::read_gatt_battery(addr).map(|pct| (pct, crate::history::now_secs())))
     })
         .into_iter().collect();
-    for (addr, cid, name) in phones {
+    for (addr, cid, name) in jobs {
         if let Some(&Some((pct, measured_at))) = levels.get(&addr) {
             battery
                 .insert(cid.clone(), Found { pct, name: strip_service_suffix(name.clone()), connected: true, measured_at: Some(measured_at) });
@@ -284,7 +313,7 @@ pub fn poll(ctx: &mut PollContext) {
 
     let (mut watching, mut waited) = (false, false);
     // A speaker without a battery property still gets an entry (with an unknown level).
-    let cids: BTreeSet<&String> = battery.keys().chain(speakers.iter()).collect();
+    let cids: BTreeSet<&String> = battery.keys().chain(speakers.iter()).chain(phones).collect();
     for cid in cids {
         if reported.contains(cid) {
             continue;
@@ -320,6 +349,7 @@ pub fn poll(ctx: &mut PollContext) {
         if s.kind == DeviceKind::Other {
             s.kind = guess_kind(&s.name);
         }
+        s.kind = correct_known_kind(&s.name, s.kind);
         if speakers.contains(cid) {
             s.kind = DeviceKind::Speaker; // a portable box is not a headset, even with CoD audio
         } else if s.kind == DeviceKind::Headset
@@ -345,9 +375,11 @@ pub fn poll(ctx: &mut PollContext) {
                 apply_fast_pair(&mut s, &b);
             }
         }
-        if s.kind == DeviceKind::Phone
-            && let Some(reading) = phone_link::reading(&s.name)
-        {
+        let link = if s.kind == DeviceKind::Phone { unique_phone_card(&names, &s.name, phone_link::reading) } else { None };
+        if found.is_none() && !speakers.contains(cid) && link.is_none() {
+            continue;
+        }
+        if let Some(reading) = link {
             s.percent = reading.percent;
             // Phone Link exposes the cache file's write time, not the phone's measurement time.
             s.measured_at = None;
@@ -364,6 +396,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phone_card_can_supply_a_level_for_one_phone_without_a_bluetooth_reading() {
+        assert_eq!(unique_phone_card(&BTreeMap::from([("Phone", 1)]), "Phone", |_| Some(80)), Some(80));
+        assert_eq!(unique_phone_card(&BTreeMap::from([("Phone", 2)]), "Phone", |_| panic!("ambiguous device")), None::<u8>);
+    }
+
+    #[test]
     fn only_a_connected_row_of_the_same_name_hides_the_bluetooth_one() {
         let row = |key: &str, connected| DeviceStatus { key: key.into(), name: "DSV2 Pro".into(), connected, ..Default::default() };
         let bt = row("bt:{1}", true);
@@ -371,6 +409,22 @@ mod tests {
         assert!(!is_duplicate(&bt, &[row("razer:0290", false)]));
         assert!(is_duplicate(&bt, &[row("bt:{1}", false)])); // our own entry
         assert!(!is_duplicate(&bt, &[row("bt:{2}", true)])); // another device of the same model
+    }
+
+    #[test]
+    fn nuphy_keyboards_override_incorrect_bluetooth_kind() {
+        for name in ["X87-5.0-BT1", "Node 75 LP-2", "Node 75 LP-1", "NuPhy Node 75", "NUPHY Air75 V3", "NuPhy Halo75 V2", "NuPhy Field75", "NuPhy Gem80", "NuPhy Kick75"] {
+            assert_eq!(correct_known_kind(name, DeviceKind::Mouse), DeviceKind::Keyboard);
+            assert_eq!(correct_known_kind(name, DeviceKind::Other), DeviceKind::Keyboard);
+        }
+    }
+
+    #[test]
+    fn unrelated_devices_keep_their_kind() {
+        for name in ["NuPhy Mouse", "NuPhy unknown", "Node 750", "Logitech Mouse", "Air75"] {
+            assert_eq!(correct_known_kind(name, DeviceKind::Mouse), DeviceKind::Mouse);
+        }
+        assert_eq!(correct_known_kind("Other keyboard", DeviceKind::Keyboard), DeviceKind::Keyboard);
     }
 
     #[test]

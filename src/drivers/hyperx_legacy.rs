@@ -30,6 +30,9 @@
 //!
 //! Read-only: only these queries are sent. A dongle whose headset does not answer is shown off.
 #![allow(clippy::doc_overindented_list_items)]
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::drivers::gate;
 use crate::hid::{HidColl, HidDev};
@@ -76,7 +79,7 @@ const MODELS: [(u16, u16, &str, Proto); 17] = [
     (0x03F0, 0x0B93, "HyperX Cloud Stinger Core Wireless", Proto::Stinger { ps: true }),
 ];
 
-#[derive(Debug, PartialEq, Default)]
+#[derive(Debug, PartialEq, Default, Clone, Copy)]
 pub struct Reading {
     pub on: bool,
     pub percent: Option<i32>,
@@ -189,6 +192,10 @@ fn stinger(c: &HidColl, ps: bool) -> Option<Reading> {
         None => return None,
     };
     if link[11] != 0x01 {
+        // Off: the next level may be another one.
+        if let Some(m) = LAST_STINGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.remove(&c.path);
+        }
         return Some(Reading::default());
     }
     let ok = |r: &[u8]| r[0] == 0xFF && r[1] == 0x12 && r[2] == 0x05;
@@ -200,7 +207,28 @@ fn stinger(c: &HidColl, ps: bool) -> Option<Reading> {
         sleep_ms(20);
         battery = d.get_feature(0xFF).filter(|r| r.len() >= 13);
     }
-    Some(battery.and_then(|r| stinger_fresh(&r, &link)).unwrap_or(Reading { on: true, ..Default::default() }))
+    let mut found = battery.and_then(|r| stinger_fresh(&r, &link));
+    if found.is_none() && !ps {
+        // Still the old reply: ask once more.
+        found = exchange(&STINGER_BATTERY, &ok).and_then(|r| stinger_fresh(&r, &link));
+    }
+    let mut last = LAST_STINGER.lock().unwrap_or_else(|e| e.into_inner());
+    Some(stinger_kept(last.get_or_insert_with(HashMap::new), &c.path, found))
+}
+
+/// The last level each Stinger Core dongle gave while its headset stayed on.
+static LAST_STINGER: Mutex<Option<HashMap<String, Reading>>> = Mutex::new(None);
+
+/// The headset is on: its level now, else the last one read (#922: after a first good reply the
+/// dongle can keep handing back the connection reply), else unknown.
+fn stinger_kept(last: &mut HashMap<String, Reading>, dongle: &str, found: Option<Reading>) -> Reading {
+    match found {
+        Some(r) => {
+            last.insert(dongle.to_string(), r);
+            r
+        }
+        None => last.get(dongle).copied().unwrap_or(Reading { on: true, ..Default::default() }),
+    }
 }
 
 /// The battery in `r`, unless the dongle handed the connection reply `link` back: read as a battery
@@ -389,6 +417,17 @@ pub fn poll(ctx: &mut PollContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_reply_keeps_the_last_level() {
+        let mut last = HashMap::new();
+        let unknown = Reading { on: true, ..Default::default() };
+        assert_eq!(stinger_kept(&mut last, "a", None), unknown);
+        let sixty = Reading { on: true, percent: Some(60), ..Default::default() };
+        assert_eq!(stinger_kept(&mut last, "a", Some(sixty)), sixty);
+        assert_eq!(stinger_kept(&mut last, "a", None), sixty);
+        assert_eq!(stinger_kept(&mut last, "b", None), unknown);
+    }
 
     #[test]
     fn stinger_stale_connection_reply_is_no_level() {

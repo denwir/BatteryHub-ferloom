@@ -5,6 +5,31 @@ use crate::drivers;
 use crate::hid::{self, HidColl};
 use crate::i18n::n_;
 
+/// Display unit. Sensor readings and their history are kept in Celsius.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TemperatureUnit {
+    #[default]
+    Celsius,
+    Fahrenheit,
+}
+
+impl TemperatureUnit {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Celsius => "°C",
+            Self::Fahrenheit => "°F",
+        }
+    }
+
+    pub fn display(self, celsius: f64) -> String {
+        let value = match self {
+            Self::Celsius => celsius,
+            Self::Fahrenheit => celsius * 9.0 / 5.0 + 32.0,
+        };
+        format!("{} {}", value.round() as i64, self.symbol())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DeviceKind {
     #[default]
@@ -115,6 +140,24 @@ pub struct HidReceiver {
     pub only_receiver: bool,
 }
 
+/// The DPI stages a mouse keeps on board (Razer: five), and which one is in use. The stage's
+/// token is what the mouse identifies the stage by, so a stage can be switched by writing the
+/// table back with another token active.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DpiState {
+    /// Index into `stages` of the stage the mouse is on.
+    pub active: usize,
+    /// (stage token, DPI). DPI is the X value; the Y value is written the same.
+    pub stages: Vec<(u8, u16)>,
+}
+
+impl DpiState {
+    /// DPI of the active stage.
+    pub fn value(&self) -> Option<u16> {
+        self.stages.get(self.active).map(|s| s.1)
+    }
+}
+
 /// One battery-powered device, as seen during a single poll.
 #[derive(Clone, Debug)]
 pub struct DeviceStatus {
@@ -143,8 +186,8 @@ pub struct DeviceStatus {
     /// false: receiver present, device switched off.
     pub connected: bool,
     pub millivolts: i32,
-    /// The system sensors' temperature in °C; -1 when it is not measured.
-    pub temp: i32,
+    /// The temperature in °C for a temperature sensor.
+    pub temp: Option<i32>,
     /// Keep showing the last value this long if the device stops answering.
     pub grace_sec: u32,
     pub vid: u16,
@@ -155,6 +198,8 @@ pub struct DeviceStatus {
     pub receiver: Option<HidReceiver>,
     /// Product identity for a gamepad read through Windows.Gaming.Input or XInput.
     pub xinput_product: Option<(u16, u16)>,
+    /// DPI stages read from the device (Razer mice), when it reports them.
+    pub dpi: Option<DpiState>,
 }
 
 impl Default for DeviceStatus {
@@ -175,12 +220,13 @@ impl Default for DeviceStatus {
             asleep: false,
             connected: true,
             millivolts: 0,
-            temp: -1,
+            temp: None,
             grace_sec: 0,
             vid: 0,
             hw: None,
             receiver: None,
             xinput_product: None,
+            dpi: None,
         }
     }
 }
@@ -238,9 +284,17 @@ impl DeviceStatus {
         matches!(self.kind, DeviceKind::Cpu | DeviceKind::Gpu | DeviceKind::Memory)
     }
 
-    /// Level text: "32%", a coarse level ("Low"), or "?".
+    /// Reading text in the default unit.
     pub fn level(&self) -> String {
-        if self.percent >= 0 {
+        self.level_in(TemperatureUnit::default())
+    }
+
+    /// Reading text, such as "32%", "32% 51 °C", "Low", or "?".
+    pub fn level_in(&self, units: TemperatureUnit) -> String {
+        if let Some(celsius) = self.temp {
+            let temperature = units.display(f64::from(celsius));
+            if self.percent >= 0 { format!("{}% {temperature}", self.percent) } else { temperature }
+        } else if self.percent >= 0 {
             format!("{}%", self.percent)
         } else if !self.level_text.is_empty() {
             self.level_text.clone()
@@ -425,15 +479,24 @@ const NEVER_TOUCH: [(u16, u16); 1] = [drivers::logitech_g435::ACB_PRODUCT];
 fn quick_poll_context(
     ids: &[(u16, u16)],
     colls: Vec<HidColl>,
+    ignored: &[(u16, u16)],
     poll_acb: impl FnOnce(&mut PollContext),
 ) -> PollContext {
-    let colls = colls.into_iter().filter(|c| ids.contains(&(c.vid, c.pid)) && !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
+    let colls = poll_collections(colls, ignored, |id| ids.contains(&id));
     let mut ctx = PollContext { colls, ..Default::default() };
     // The owner reads the protected dongle directly, even if the shared list is empty.
-    if ids.contains(&drivers::logitech_g435::ACB_PRODUCT) {
+    let acb = drivers::logitech_g435::ACB_PRODUCT;
+    if ids.contains(&acb) && !ignored.contains(&acb) {
         poll_acb(&mut ctx);
     }
     ctx
+}
+
+fn poll_collections(colls: Vec<HidColl>, ignored: &[(u16, u16)], wanted: impl Fn((u16, u16)) -> bool) -> Vec<HidColl> {
+    colls.into_iter().filter(|c| {
+        let id = (c.vid, c.pid);
+        wanted(id) && !ignored.contains(&id) && !NEVER_TOUCH.contains(&id)
+    }).collect()
 }
 
 fn hid_collections(rescan: bool) -> Vec<HidColl> {
@@ -474,15 +537,17 @@ pub fn is_ignored(vid: u16, pid: u16) -> bool {
 /// behind a plugged-in receiver was switched on or woke up, which Windows does not report.
 /// Bluetooth, BLE and XInput are not touched.
 pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
-    let mut ctx = quick_poll_context(ids, hid_collections(false), drivers::logitech_g435::poll_acb);
+    let mut ctx = quick_poll_context(ids, hid_collections(false), &ignored_devices(), drivers::logitech_g435::poll_acb);
     if ctx.colls.is_empty() {
         return ctx.out;
     }
     drivers::razer_blackshark_ps::poll_quick(&mut ctx); // cached; gate the audio before any mode switch
     drivers::sony_pulse3d::poll_quick(&mut ctx); // push-only; drains queued status reports
+    drivers::hyperx_flight2::poll(&mut ctx); // push-only; shows what its listener heard
     drivers::steam::poll_quick(&mut ctx); // short listen only; the full read waits for 0x43
     drivers::steelseries::poll(&mut ctx);
     drivers::logitech_g321::poll(&mut ctx);
+    drivers::logitech_g325::poll(&mut ctx);
     drivers::logitech_prox2::poll(&mut ctx);
     drivers::logitech_g435::poll_adf(&mut ctx);
     drivers::logitech_g735::poll(&mut ctx);
@@ -515,6 +580,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::darmoshark::poll(&mut ctx);
     drivers::darmoshark_m3pro::poll(&mut ctx);
     drivers::sonix::poll(&mut ctx);
+    drivers::atk_hub::poll(&mut ctx);
     drivers::gsky::poll(&mut ctx);
     drivers::semico::poll(&mut ctx);
     drivers::pulsar::poll(&mut ctx);
@@ -580,6 +646,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::drivercore::poll(&mut ctx);
     drivers::flydigi::poll(&mut ctx);
     drivers::gamesir::poll(&mut ctx);
+    drivers::gamesir_sapjoy::poll(&mut ctx);
     drivers::sinowealth::poll(&mut ctx);
     drivers::endgame_4k::poll(&mut ctx);
     drivers::endgame_we::poll(&mut ctx);
@@ -599,6 +666,7 @@ pub fn poll_hardware(ids: &[(u16, u16)]) -> Vec<DeviceStatus> {
     drivers::dareu::poll(&mut ctx);
     drivers::dareu_em901x::poll(&mut ctx);
     drivers::niceboy::poll(&mut ctx);
+    drivers::nuphy::poll(&mut ctx);
     drivers::raigor::poll(&mut ctx);
     drivers::fractal::poll(&mut ctx);
     drivers::audeze::poll(&mut ctx);
@@ -739,17 +807,15 @@ pub(crate) fn bluetooth_reads<T: Send, R: Send>(jobs: Vec<T>, read: impl Fn(T) -
 }
 
 fn poll_with(colls: Vec<HidColl>, progress: impl FnOnce(&[DeviceStatus])) -> Vec<DeviceStatus> {
-    let colls: Vec<HidColl> = colls.into_iter().filter(|c| !NEVER_TOUCH.contains(&(c.vid, c.pid))).collect();
-    let mut ctx = PollContext { colls, ..Default::default() };
-    let ignored = ignored_devices();
-    if !ignored.is_empty() {
-        ctx.colls.retain(|c| !ignored.contains(&(c.vid, c.pid)));
-    }
+    let mut ctx = PollContext { colls: poll_collections(colls, &ignored_devices(), |_| true), ..Default::default() };
     // Vendor drivers first, generic fallbacks last (same order as the original chain).
     drivers::razer_blackshark_ps::poll(&mut ctx);
+    drivers::kraken_v4::poll(&mut ctx);
     drivers::sony_pulse3d::poll(&mut ctx);
+    drivers::hyperx_flight2::poll(&mut ctx);
     drivers::steelseries::poll(&mut ctx);
     drivers::logitech_g321::poll(&mut ctx);
+    drivers::logitech_g325::poll(&mut ctx);
     drivers::logitech_prox2::poll(&mut ctx);
     drivers::logitech_g435::poll(&mut ctx);
     drivers::logitech_g735::poll(&mut ctx);
@@ -782,6 +848,7 @@ fn poll_with(colls: Vec<HidColl>, progress: impl FnOnce(&[DeviceStatus])) -> Vec
     drivers::darmoshark::poll(&mut ctx);
     drivers::darmoshark_m3pro::poll(&mut ctx);
     drivers::sonix::poll(&mut ctx);
+    drivers::atk_hub::poll(&mut ctx);
     drivers::gsky::poll(&mut ctx);
     drivers::semico::poll(&mut ctx);
     drivers::pulsar::poll(&mut ctx);
@@ -847,6 +914,7 @@ fn poll_with(colls: Vec<HidColl>, progress: impl FnOnce(&[DeviceStatus])) -> Vec
     drivers::drivercore::poll(&mut ctx);
     drivers::flydigi::poll(&mut ctx);
     drivers::gamesir::poll(&mut ctx);
+    drivers::gamesir_sapjoy::poll(&mut ctx);
     drivers::sinowealth::poll(&mut ctx);
     drivers::endgame_4k::poll(&mut ctx);
     drivers::endgame_we::poll(&mut ctx);
@@ -866,6 +934,7 @@ fn poll_with(colls: Vec<HidColl>, progress: impl FnOnce(&[DeviceStatus])) -> Vec
     drivers::dareu::poll(&mut ctx);
     drivers::dareu_em901x::poll(&mut ctx);
     drivers::niceboy::poll(&mut ctx);
+    drivers::nuphy::poll(&mut ctx);
     drivers::raigor::poll(&mut ctx);
     drivers::fractal::poll(&mut ctx);
     drivers::audeze::poll(&mut ctx);
@@ -989,7 +1058,7 @@ mod missing_tests {
         let other = (0x046D, 0x0ADF);
         let collections = [acb, other].map(|(vid, pid)| HidColl { vid, pid, ..Default::default() }).to_vec();
         for ids in [vec![acb], vec![other, acb]] {
-            let ctx = quick_poll_context(&ids, collections.clone(), |ctx| {
+            let ctx = quick_poll_context(&ids, collections.clone(), &[], |ctx| {
                 assert!(ctx.find(acb.0, acb.1, |_| true).is_empty());
                 ctx.add(DeviceStatus { hw: Some(acb), percent: 70, ..Default::default() }, acb.0, acb.1);
             });
@@ -997,7 +1066,9 @@ mod missing_tests {
             assert_eq!(ctx.out.len(), 1);
             assert_eq!(ctx.out[0].percent, 70);
         }
-        let ctx = quick_poll_context(&[other], collections, |_| panic!("protected product was not requested"));
+        let ignored = quick_poll_context(&[acb, other], collections.clone(), &[acb, other], |_| panic!("protected product was ignored"));
+        assert!(ignored.colls.is_empty() && ignored.out.is_empty());
+        let ctx = quick_poll_context(&[other], collections, &[], |_| panic!("protected product was not requested"));
         assert_eq!(ctx.colls.len(), 1);
         assert!(ctx.out.is_empty());
     }

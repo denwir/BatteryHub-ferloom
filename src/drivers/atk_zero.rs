@@ -18,7 +18,9 @@ const VID: u16 = 0x373B;
 /// The cable first: while charging it has the fresh reading.
 const ZERO: [u16; 3] = [0x1154, 0x124F, 0x1155];
 const ZERO_CABLE: u16 = 0x1154;
-const NANO_8K: u16 = 0x1178;
+/// The 8K Nano dongle and the 1K / 8K dongles ATK's web driver reads the same way (battery-hub,
+/// atk-holtek.js; 10F0 / 10F1 not tried on hardware).
+const NANOS: [u16; 3] = [0x1178, 0x10F0, 0x10F1];
 const LEVEL: u8 = 0x07;
 const CABLE_STATE: u8 = 0x08;
 
@@ -95,26 +97,28 @@ fn nano_read(c: &HidColl) -> Option<Option<(i32, bool)>> {
 }
 
 fn poll_nano(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, NANO_8K) {
-        return;
+    for pid in NANOS {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.page() == 0xFF10 && c.usage() == 0x0001 && c.feat_len() >= 9 && c.in_len() >= 11);
+        let Some(found) = colls.iter().find_map(nano_read) else { continue };
+        // The dongle speaks this protocol: nothing else asks it.
+        ctx.claim(VID, pid);
+        let Some((percent, charging)) = found else { continue };
+        ctx.push(DeviceStatus {
+            key: format!("atknano8k:{pid:04x}"),
+            name: if pid == 0x1178 { "ATK 8K Nano mouse" } else { "ATK mouse" }.into(),
+            kind: DeviceKind::Mouse,
+            via: "2.4 GHz receiver".into(),
+            vid: VID,
+            hw: Some((VID, pid)),
+            grace_sec: 1800,
+            percent,
+            charging,
+            ..Default::default()
+        });
     }
-    let colls = ctx.find(VID, NANO_8K, |c| c.page() == 0xFF10 && c.usage() == 0x0001 && c.feat_len() >= 9 && c.in_len() >= 11);
-    let Some(found) = colls.iter().find_map(nano_read) else { return };
-    // The dongle speaks this protocol: nothing else asks it.
-    ctx.claim(VID, NANO_8K);
-    let Some((percent, charging)) = found else { return };
-    ctx.push(DeviceStatus {
-        key: "atknano8k:1178".into(),
-        name: "ATK 8K Nano mouse".into(),
-        kind: DeviceKind::Mouse,
-        via: "2.4 GHz receiver".into(),
-        vid: VID,
-        hw: Some((VID, NANO_8K)),
-        grace_sec: 1800,
-        percent,
-        charging,
-        ..Default::default()
-    });
 }
 
 pub fn poll(ctx: &mut PollContext) {

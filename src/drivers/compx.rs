@@ -252,6 +252,29 @@ fn read(c: &HidColl) -> Option<Reading> {
 
 static NEXT_TRY: Mutex<Option<HashMap<(u16, u16), Instant>>> = Mutex::new(None);
 
+/// Last level each mouse reported on battery, for mice whose level reads high while charging.
+static ON_BATTERY: Mutex<Option<HashMap<String, i32>>> = Mutex::new(None);
+
+/// Mice whose own level reads high while charging.
+fn level_rises_on_charge(prod: &Product) -> bool {
+    prod.group == "madr"
+}
+
+/// The charger raises the voltage the mouse's level comes from, so on the cable it reads high (a
+/// MAD R at 70 % says 90-95 % at once, and stays there until the charge is done). While charging,
+/// the level last read on battery is shown, or none when there is none. 100 % passes: the mouse
+/// says it when the charge has finished.
+fn shown_level(on_battery: &mut Option<i32>, level: i32, charging: bool) -> i32 {
+    if !charging {
+        *on_battery = Some(level);
+        return level;
+    }
+    if level >= 100 {
+        return level;
+    }
+    on_battery.unwrap_or(-1)
+}
+
 fn key(prod: &Product) -> String {
     format!("compx:{}", prod.group)
 }
@@ -327,6 +350,18 @@ pub fn poll(ctx: &mut PollContext) {
         // Pulsar's reply byte 7 is authoritative for both USB and radio. Other cable drivers may
         // omit that bit, so preserve their established cable-means-powered behavior.
         let charging = if vid == 0x3710 { power } else { power || prod.cable };
+        let level = if level_rises_on_charge(prod) {
+            let mut g = ON_BATTERY.lock().unwrap_or_else(|e| e.into_inner());
+            let m = g.get_or_insert_with(HashMap::new);
+            let mut on_battery = m.get(&logical_key).copied();
+            let shown = shown_level(&mut on_battery, level, charging);
+            if let Some(l) = on_battery {
+                m.insert(logical_key.clone(), l);
+            }
+            shown
+        } else {
+            level
+        };
         // Keep the receiver as the presence anchor when it is also plugged in. That gives the
         // last-known reading its grace period if the mouse briefly reconnects after cable removal.
         let s = DeviceStatus {
@@ -514,6 +549,26 @@ mod tests {
         assert_eq!(ctx.out.len(), 1);
         assert!(ctx.out[0].charging);
         assert!(ctx.is_claimed(0x373B, 0x104D) && ctx.is_claimed(0x373B, 0x103F));
+    }
+
+    #[test]
+    fn madr_charging_shows_the_level_on_battery() {
+        // Recorded on a MAD R (2026-11-30), one full charge on the cable: 70 % on battery at
+        // 3984 mV; plugged in, the mouse said 90 % (4051 mV), 95 % 21 s later, and stayed at 95 %
+        // for 35 minutes while the voltage rose to 4197 mV in 10 minutes and then held at about
+        // 4.2 V. It said 100 % when the charge finished, and still 100 % (4205 mV) unplugged.
+        let mut on_battery = None;
+        assert_eq!(shown_level(&mut on_battery, 70, false), 70);
+        assert_eq!(shown_level(&mut on_battery, 90, true), 70);
+        assert_eq!(shown_level(&mut on_battery, 95, true), 70);
+        assert_eq!(shown_level(&mut on_battery, 100, true), 100); // the charge has finished
+        assert_eq!(shown_level(&mut on_battery, 100, false), 100);
+        // A later charge starts from the new level on battery.
+        assert_eq!(shown_level(&mut on_battery, 85, false), 85);
+        assert_eq!(shown_level(&mut on_battery, 95, true), 85);
+        // Never seen on battery (the app started while it charged): unknown, not 95 %.
+        assert_eq!(shown_level(&mut None, 95, true), -1);
+        assert_eq!(shown_level(&mut None, 100, true), 100);
     }
 
     #[test]

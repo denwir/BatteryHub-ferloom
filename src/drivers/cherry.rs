@@ -7,8 +7,8 @@
 //!   request  04 SL SH 1A 03 00 00 55 ...         S = sum of bytes 3.. (LE)
 //!   reply    04 .. .. 1A .. .. .. .. LL PW       LL = level %, PW non-zero on USB power
 //!
-//! The "MX8.3 Dongle" 046A:01DB has the same collection; unconfirmed, so it is listed only when it
-//! gives a level.
+//! The "MX8.3 Dongle" 046A:01DB and the MX 3.0S "Pokemon" dongle 01CF have the same collection;
+//! unconfirmed, so they are listed only when they give a level.
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
 
@@ -16,6 +16,7 @@ const VID: u16 = 0x046A;
 /// Cable first: both connections are one keyboard.
 const PIDS: [(u16, &str); 2] = [(0x00E3, "USB cable"), (0x00EA, "2.4 GHz receiver")];
 const MX83: u16 = 0x01DB;
+const MX30S_POKEMON: u16 = 0x01CF;
 
 pub fn request() -> [u8; 64] {
     let mut r = [0u8; 64];
@@ -68,6 +69,12 @@ pub fn poll(ctx: &mut PollContext) {
     {
         let s = DeviceStatus { percent, charging, ..status("cherry:mx83", "CHERRY MX 8.3", MX83, "2.4 GHz receiver") };
         ctx.add(s, VID, MX83);
+    }
+    if !ctx.is_claimed(VID, MX30S_POKEMON)
+        && let Some(Some((percent, charging))) = read(ctx, MX30S_POKEMON)
+    {
+        let s = DeviceStatus { percent, charging, ..status("cherry:mx30s-pokemon", "CHERRY MX 3.0S Wireless", MX30S_POKEMON, "2.4 GHz receiver") };
+        ctx.add(s, VID, MX30S_POKEMON);
     }
 }
 

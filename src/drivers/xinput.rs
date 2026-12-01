@@ -166,7 +166,7 @@ pub fn poll(ctx: &mut PollContext) {
         let pad = query(user, BATTERY_DEVTYPE_GAMEPAD);
         let product = slot_product(user);
         let has_vendor_reading = |hw| ctx.out.iter().any(|s| s.hw == Some(hw) && s.kind == DeviceKind::Gamepad);
-        if product.is_some_and(|(vid, pid)| super::gamesir::supports(vid, pid) && has_vendor_reading((vid, pid))) {
+        if product.is_some_and(|(vid, pid)| (super::gamesir::supports(vid, pid) || super::gamesir_sapjoy::supports(vid, pid)) && has_vendor_reading((vid, pid))) {
             continue;
         }
         // Read over Bluetooth LE (gamesir_ble.rs, armorx.rs): XInput only ever says "Full" for these.

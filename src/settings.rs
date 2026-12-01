@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, HMENU, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
 };
 
-use crate::device::{DeviceKind, DeviceStatus};
+use crate::device::{DeviceKind, DeviceStatus, TemperatureUnit};
 use crate::i18n::{n_, tr, trf};
 use crate::install::{self as inst, HKCU};
 use crate::ui::{MenuIcons, glyph};
@@ -31,6 +31,16 @@ pub const NAME_MAX: usize = 48;
 
 fn sub(settings_key: &str, name: &str) -> String {
     format!(r"{settings_key}\{name}")
+}
+
+const TEMPERATURE_UNIT: &str = "TemperatureUnit";
+
+pub fn temperature_unit(settings_key: &str) -> TemperatureUnit {
+    if util::reg_get_dword(settings_key, TEMPERATURE_UNIT) == Some(1) { TemperatureUnit::Fahrenheit } else { TemperatureUnit::Celsius }
+}
+
+pub fn set_temperature_unit(settings_key: &str, unit: TemperatureUnit) -> bool {
+    inst::create(HKCU, settings_key).is_some_and(|k| k.set_dword(TEMPERATURE_UNIT, u32::from(unit == TemperatureUnit::Fahrenheit)))
 }
 
 /// Warning level for one device (the percentage at or below which it turns red).
@@ -553,6 +563,7 @@ const DEVICE_SUBKEYS: &[&str] = &[
     "Warn5",
     "BatteryAlerts",
     "RedIcon",
+    "BudsLayout",
     "IconColor",
     "IconFile",
     "Hover",
@@ -906,6 +917,7 @@ pub fn append_device_menus(
     renamed: &HashSet<String>,
     hidden: &HashSet<String>,
     vertical: bool,
+    units: TemperatureUnit,
     icons: &mut MenuIcons,
 ) {
     unsafe {
@@ -913,9 +925,9 @@ pub fn append_device_menus(
             let Ok(sub) = CreatePopupMenu() else { continue };
             MenuIcons::check_or_icon(sub);
             let id = |item: usize| MENU_BASE + i * STRIDE + item;
-            // A system sensor (CPU, GPU, RAM) has a load, no battery: only what applies to it.
+            // System sensors have their own readings and settings.
             let sys = d.is_system();
-            let state = if sys { d.level() } else { d.charge_text() };
+            let state = if sys { d.level_in(units) } else { d.charge_text() };
             let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &hs(&format!("{} - {state}", d.name)));
             let _ = AppendMenuW(sub, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             let only = battery_only(settings_key, &d.key);
@@ -1136,7 +1148,6 @@ pub fn append_device_menus(
             }
 
             let n = windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount(Some(menu));
-            let state = if sys { d.level() } else { d.charge_text() };
             let label = if hidden.contains(&d.key) {
                 format!("{}  ({state}, {})", d.name, tr("hidden"))
             } else {
@@ -1215,6 +1226,17 @@ fn hs(s: &str) -> windows::core::HSTRING {
 mod tests {
     use super::*;
     use crate::device::Buds;
+
+    #[test]
+    fn temperature_unit_is_saved_and_defaults_to_celsius() {
+        let key = format!(r"Software\BatteryHubTest-temperature-unit-{}", std::process::id());
+        assert_eq!(temperature_unit(&key), TemperatureUnit::Celsius);
+        assert!(set_temperature_unit(&key, TemperatureUnit::Fahrenheit));
+        assert_eq!(temperature_unit(&key), TemperatureUnit::Fahrenheit);
+        assert!(set_temperature_unit(&key, TemperatureUnit::Celsius));
+        assert_eq!(temperature_unit(&key), TemperatureUnit::Celsius);
+        assert!(inst::delete_tree(HKCU, &key));
+    }
 
     #[test]
     fn level_bands_follow_the_warning_level() {
@@ -1359,10 +1381,12 @@ mod tests {
         set("Known", "mouse", "a mouse");
         set("Known", "keys", "a keyboard");
         set("IconColor", "mouse", "red");
+        assert!(set_buds_style(&key, "mouse", BudsStyle::Bars));
         set("Names", "keys", "My keys");
         move_device_settings(&key, "mouse", "keys").unwrap();
         set_merged(&key, "mouse", "keys");
         assert_eq!((get("IconColor", "keys").as_deref(), get("IconColor", "mouse")), (Some("red"), None));
+        assert_eq!(buds_style(&key, "keys"), BudsStyle::Bars);
         set("Known", "keys", "a mouse"); // read while joined
         clear_merged(&key, "mouse");
         restore_device_settings(&key, "mouse", "keys").unwrap();
@@ -1371,6 +1395,10 @@ mod tests {
         assert_eq!(get("Names", "keys").as_deref(), Some("My keys"));
         assert_eq!(get("Known", "keys").as_deref(), Some("a keyboard"));
         assert_eq!(get("Known", "mouse").as_deref(), Some("a mouse"));
+        assert_eq!(buds_style(&key, "mouse"), BudsStyle::Bars);
+        assert_eq!(buds_style(&key, "keys"), BudsStyle::default());
+        forget_device(&key, "mouse");
+        assert_eq!(buds_style(&key, "mouse"), BudsStyle::default());
         assert!(inst::delete_tree(HKCU, &key));
     }
 

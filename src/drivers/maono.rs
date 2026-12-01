@@ -1,6 +1,8 @@
-//! MAONO PD200W microphone on its 2.4 GHz receiver (352F:040E, interface 3, 000C:0001). As the
-//! original C++ BatteryHub reads it (GPL-3.0, src/drivers/maono.cpp, tested there by the owner; frame
-//! from maomao and the PD100W's battery register). Report C4, 64 bytes, only GET (04) is sent:
+//! MAONO wireless microphones on their 2.4 GHz receivers (interface 3, 000C:0001): the PD200W
+//! (352F:040E), as the original C++ BatteryHub reads it (GPL-3.0, src/drivers/maono.cpp, tested there
+//! by the owner; frame from maomao and the PD100W's battery register), and the DGM20W (352F:041A),
+//! which answers the same read (checked on one by its owner, #592). Report C4, 64 bytes, only GET
+//! (04) is sent:
 //!
 //!   request  C4 09 00 00 04 42 00 SS SS          register 0042; SS = -(sum of bytes 0..6), LE
 //!   reply    C4 LN 00 00 04 (reg value)* SS SS   little-endian pairs, checksum over what precedes it
@@ -8,7 +10,8 @@ use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::HidDev;
 
 const VID: u16 = 0x352F;
-const PID: u16 = 0x040E;
+/// (product, key, name)
+const MODELS: [(u16, &str, &str); 2] = [(0x040E, "maono:pd200w", "MAONO PD200W"), (0x041A, "maono:dgm20w", "MAONO DGM20W")];
 const REPORT: u8 = 0xC4;
 const GET: u8 = 0x04;
 const BATTERY: u16 = 0x0042;
@@ -48,27 +51,29 @@ pub fn parse(r: &[u8]) -> Option<i32> {
 }
 
 pub fn poll(ctx: &mut PollContext) {
-    if ctx.is_claimed(VID, PID) {
-        return;
+    for (pid, key, name) in MODELS {
+        if ctx.is_claimed(VID, pid) {
+            continue;
+        }
+        let colls = ctx.find(VID, pid, |c| c.iface == 3 && c.page() == 0x000C && c.usage() == 0x0001 && c.in_len() == 64 && c.out_len() == 64);
+        if colls.is_empty() {
+            continue;
+        }
+        // The receiver stays plugged in with the microphone off: nothing else may report it.
+        ctx.claim(VID, pid);
+        let Some(percent) = colls.iter().find_map(|c| HidDev::open(c)?.ask(&request(), 1000, parse)) else { continue };
+        ctx.push(DeviceStatus {
+            key: key.into(),
+            name: name.into(),
+            kind: DeviceKind::Microphone,
+            via: "2.4 GHz receiver".into(),
+            vid: VID,
+            hw: Some((VID, pid)),
+            grace_sec: 600,
+            percent,
+            ..Default::default()
+        });
     }
-    let colls = ctx.find(VID, PID, |c| c.iface == 3 && c.page() == 0x000C && c.usage() == 0x0001 && c.in_len() == 64 && c.out_len() == 64);
-    if colls.is_empty() {
-        return;
-    }
-    // The receiver stays plugged in with the microphone off: nothing else may report it.
-    ctx.claim(VID, PID);
-    let Some(percent) = colls.iter().find_map(|c| HidDev::open(c)?.ask(&request(), 1000, parse)) else { return };
-    ctx.push(DeviceStatus {
-        key: "maono:pd200w".into(),
-        name: "MAONO PD200W".into(),
-        kind: DeviceKind::Microphone,
-        via: "2.4 GHz receiver".into(),
-        vid: VID,
-        hw: Some((VID, PID)),
-        grace_sec: 600,
-        percent,
-        ..Default::default()
-    });
 }
 
 #[cfg(test)]
