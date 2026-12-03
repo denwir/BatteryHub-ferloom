@@ -621,6 +621,7 @@ struct App {
     connection_recovery_required: bool,
     /// Last time the history was written.
     history_saved: Option<Instant>,
+    history_pruned: Option<Instant>,
     tip_for: Option<usize>,
     tracking: bool,
     taskbar_created: u32,
@@ -4998,7 +4999,10 @@ impl App {
                 }
             }
         }
-        self.history.prune(now);
+        if self.history_pruned.is_none_or(|last| last.elapsed().as_secs() >= 60) {
+            self.history.prune(now);
+            self.history_pruned = Some(Instant::now());
+        }
         self.finish_history_save();
         let live = dashboard_open();
         if live {
@@ -6931,7 +6935,7 @@ impl App {
     /// Fresh readings for open dashboards (they show the live level and state).
     fn send_to_dashboards(&self) {
         if batteryhub::dashboard::any_open() {
-            batteryhub::dashboard::send_statuses(self.main, &self.dashboard_devices());
+            batteryhub::dashboard::send_statuses(self.main, self.dashboard_devices());
         }
     }
 
